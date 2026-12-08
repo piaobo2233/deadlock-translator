@@ -13,10 +13,11 @@ from app.storage.usage import cost_of, cost_info
 from app.translation.results import TranslationResult, TranslationStatus
 from app.translation.client import ApiResponse, ChatCompletionClient, RETRY_STATUS, RETRY_EXCEPTIONS
 from app.translation.control import RequestControl
-from app.translation.query import QueryKey
+from app.translation.query import QueryKey, receive_message_scope
 from app.storage.requests import JournalError, RequestJournal, RequestState
 from app.translation.sharing import SharedRequest, RequestReservation
 from app.translation.parameters import request_parameters
+from app.config.providers import FREE_ENDPOINT
 from app.storage.learning_cache import PersistentLearningCache, QUALITY_VERSION, QUALITY_CHECKS
 
 _INACTIVE_MARKER = '[词条已停用或删除，已停止请求]'
@@ -54,13 +55,6 @@ class TranslationEngine:
         self.memory = memory
         self.local_cache = cache
         self.pending = pending
-        from app.storage.review_queue import ReviewQueue
-        self.review_queue = (ReviewQueue(getattr(pending, 'path', '') or
-            os.path.join(os.path.dirname(learning.path), 'pending.json'), learning.path)
-            if learning is not None else None)
-        self.review_error = ''
-        self._review_unsaved = {}
-        self._review_recovered = False
         self.usage = usage
         self.glossary_hits = glossary_hits
         self.cache = collections.OrderedDict()
@@ -81,7 +75,6 @@ class TranslationEngine:
         self.token_total = {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'calls': 0}
         self._fail_streak = 0
         self.local_until = 0.0
-        self._last_usage = None
         self.price_in = float(price_in or 0.0)
         self.price_out = float(price_out or 0.0)
         self.budget_session = float(budget_session or 0.0)
@@ -92,7 +85,11 @@ class TranslationEngine:
         self._cache_context = None
         self.api_attempts = 0
         self._state_lock = threading.RLock()
+        # Budgeted calls serialize through settlement, including unknown-cost fences.
+        self.receive_workers = 1 if self.budget_session or self.budget_daily else 2
         self._api_lock = threading.Lock()
+        self._receive_slots = threading.BoundedSemaphore(self.receive_workers)
+        self._config_revision = 0
         self._request = threading.local()
         self.accounting_error = ""
         self.journal = (RequestJournal(os.path.join(os.path.dirname(learning.path), "requests"))
@@ -100,14 +97,15 @@ class TranslationEngine:
         self._request_accounting = self.journal is not None and callable(getattr(type(usage), "attach_requests", None))
         if self._request_accounting:
             usage.attach_requests(self.journal)
-        self._save_retry_at = collections.OrderedDict()
         self._flight_lock = threading.Lock()
         self._flights = {}
         self.journal_error = ""
-        self.retry_review_records()
 
     def query_key(self, text):
-        return self.journal.query_key(text) if self.journal is not None else QueryKey.from_text(text)
+        if self.journal is not None:
+            return self.journal.query_key(text)
+        scope = receive_message_scope.get()
+        return QueryKey.from_text(text, domain='deadlock-message-' + scope) if scope else QueryKey.from_text(text)
 
     def _refresh_state(self):
         revision = None
@@ -140,6 +138,8 @@ class TranslationEngine:
                 if key in config and getattr(self, key) != config[key]:
                     setattr(self, key, config[key])
                     changed.append(key)
+            if changed:
+                self._config_revision += 1
         return changed
 
     def learning_policy(self):
@@ -172,7 +172,6 @@ class TranslationEngine:
                     provenance=dict(recovery='explicit_current_rules',checked_at=time.time(),
                                     model=record['attempts'][-1].get('params',{}).get('model','unknown')))
                 if receipt.saved:
-                    self._record_candidate(original, value, quality, request_id=request_id, origin='historical_learning_recovery')
                     self.journal.learning_completed(original,request_id,receipt)
                     self._refresh_state()
                 return receipt
@@ -190,15 +189,22 @@ class TranslationEngine:
     def _typed(decision):
         legacy, from_l0, attempts = decision[:3]
         result = TranslationResult.from_legacy(*legacy)
+        trace = decision[6] if len(decision) > 6 else None
+        if trace and trace.get('failure_detail') and result.source == 'outcome_unknown':
+            result = replace(result, reason=trace['failure_detail'])
+        if trace is None and result.successful:
+            route = "cache" if from_l0 or result.source in {"cache", "learning_cache", "memory"} else result.source
+            trace = {'route': route}
         return replace(result, source="cache" if from_l0 else result.source, api_attempts=attempts,
                        request_id=decision[3] if len(decision) > 3 else "",
                        save_receipt=decision[4] if len(decision) > 4 else None,
-                       network_participated=bool(attempts or (len(decision) > 5 and decision[5])))
+                       network_participated=bool(attempts or (len(decision) > 5 and decision[5])),
+                       trace=trace)
 
     def request_context(self):
         # Only the digest travels through the runtime queue; never credentials.
         with self._state_lock:
-            fields = (self.api_key, self.endpoint, self.model, self.offline, self.hard_offline, self.system_prompt,
+            fields = (self._config_revision, self.api_key, self.endpoint, self.model, self.offline, self.hard_offline, self.system_prompt,
                       request_parameters(self.endpoint, self.model).snapshot())
             return hashlib.sha256(repr(fields).encode()).hexdigest()
 
@@ -250,9 +256,10 @@ class TranslationEngine:
                 return replace(unavailable, api_attempts=result.api_attempts,
                                request_id=result.request_id, save_receipt=result.save_receipt,
                                network_participated=result.network_participated)
-            local = self.learning.lookup(text) if self.learning is not None else None
-        if local is not None and result.successful and local[0] != result.text:
-            return replace(result, text=local[0])
+            local = self._authority_hit(text) if self.learning is not None else None
+            if local is not None and result.successful and local[0] != result.text:
+                return replace(result, text=local[0], trace=dict(self._exact_trace(text, local[1]),
+                               original_request=result.trace))
         return result
 
     def try_local_result(self, text):
@@ -275,6 +282,12 @@ class TranslationEngine:
             return None
         try:
             record = self.journal.read(text)
+            if (record is None and getattr(self, 'target', 'zh-Hans') == 'zh-Hans'
+                    and self.journal.query_key(text).domain.startswith('deadlock-message-')):
+                old_key = QueryKey.from_text(text)
+                old = self.journal.read_path(os.path.join(self.journal.directory, old_key.fingerprint + '.json'))
+                if old and (reason := self.journal.gate(old)):
+                    return (("", reason), False, 0, old['request_id'])
         except JournalError as exc:
             return (("", exc.reason), False, 0)
         gate = self.journal.gate(record)
@@ -290,82 +303,7 @@ class TranslationEngine:
     def _recover_decision(self, text, decision):
         if decision[0][1] != "recovery_unsaved":
             return decision
-        key = self.query_key(text)
-        with self._state_lock:
-            previous = self._save_retry_at.get(key, 0)
-            if time.monotonic() < previous:
-                return decision
-            self._save_retry_at[key] = time.monotonic() + 1.0
-            self._save_retry_at.move_to_end(key)
-            if len(self._save_retry_at) > self.CACHE_LIMIT:
-                self._save_retry_at.popitem(last=False)
-        record = self.journal.read(text)
-        value = decision[0][0]
-        quality = record.get('quality_checks') or self.rules.quality_report(text, value, self.glossary)
-        self._record_candidate(text, value, quality, request_id=decision[3], origin='recovery')
-        receipt = self._save_personal_result(text, value, decision[3], quality,
-            provenance=dict(recovery=True, model=record['attempts'][-1].get('params', {}).get('model', 'unknown')))
-        with self._state_lock:
-            self._refresh_state()
-        return ((value, 'glossary' if receipt.saved else 'recovery_unsaved'), False, 0, decision[3], receipt)
-
-    def _save_personal_result(self, text, value, request_id, quality, *, provenance):
-        # Commit the formal entry first. A failed write stays recoverable from
-        # the qualified journal, rather than being hidden by a cache hit.
-        learned = self.learning.learn(text, value, request_id=request_id, quality_checks=quality)
-        receipt = learned.receipt
-        if receipt.saved:
-            self.learning_cache.save(text, value, request_id=request_id,
-                policy_fingerprint=self.learning_policy(), quality_checks=quality,
-                provenance=provenance)
-        return receipt
-
-    def _record_candidate(self, original, translation, quality, *, request_id=None, origin='translate'):
-        if self.review_queue is None:
-            return True
-        request_id = request_id if request_id is not None else getattr(self._request, 'request_id', '')
-        context=getattr(self._request,'context',None)
-        payload = dict(request_id=request_id, quality_checks=quality or {}, model=context[2] if context else self.model, origin=origin,
-                       note=('质量检查未通过：' + quality['reason']) if quality and quality.get('reason') else '')
-        saved = self.review_queue.record(original, translation, **payload)
-        with self._state_lock:
-            key = (original, translation, request_id)
-            if saved:
-                self._review_unsaved.pop(key, None)
-            else:
-                self._review_unsaved[key] = payload
-            self.review_error = '审核记录保存失败；已保留结果，暂停新 API，可重试保存' if self._review_unsaved else ''
-        return saved
-
-    def retry_review_records(self):
-        if self.review_queue is None:
-            return True
-        if not self._review_recovered:
-            try:
-                existing={(row.get('original'),row.get('api_translation',row.get('translation')),identifier)
-                    for row in self.review_queue.items() for identifier in row.get('request_ids',[])}
-                for row in self.journal.review_candidates():
-                    value=self.rules.clean_translation(row['translation']) or row['translation']
-                    if (row['original'],value,row['request_id']) in existing:continue
-                    quality=self.rules.quality_report(row['original'],value,self.glossary)
-                    if not row['complete']:
-                        quality=dict(version=QUALITY_VERSION,checks=dict.fromkeys(QUALITY_CHECKS,'not_run'),
-                                     reason='response_incomplete')
-                    self._record_candidate(row['original'],value,quality,
-                        request_id=row['request_id'],origin='journal_recovery')
-                self._review_recovered=True
-            except (OSError,ValueError,TypeError,KeyError,JournalError) as exc:
-                self.review_error=f'审核恢复记录读取异常（{type(exc).__name__}）；暂停新 API，可重新读取'
-                return False
-        with self._state_lock:
-            items = list(self._review_unsaved.items())
-        for (original, translation, request_id), payload in items:
-            if self.review_queue.record(original, translation, **payload):
-                with self._state_lock:
-                    self._review_unsaved.pop((original, translation, request_id), None)
-        with self._state_lock:
-            self.review_error = '审核记录保存失败；已保留结果，暂停新 API，可重试保存' if self._review_unsaved else ''
-            return not self._review_unsaved
+        return ((decision[0][0], 'cache'), False, 0, decision[3])
 
     def translate_result(self, text, *, control=None):
         result = self._typed(self._translate_decision(text, control or RequestControl()))
@@ -373,8 +311,6 @@ class TranslationEngine:
 
     def _finalize_result(self, result, control):
         problem = self._accounting_problem() if result.api_attempts else ""
-        if self.review_error and result.successful:
-            result = replace(result, warning='；'.join(filter(None, (result.warning, self.review_error))))
         if result.api_attempts and problem:
             warning = "消费记录异常，已暂停新 API 请求；本次可能已产生费用"
             result = replace(result, warning="；".join(filter(None, (result.warning, warning))))
@@ -389,7 +325,7 @@ class TranslationEngine:
             result = replace(TranslationResult.from_legacy("", "expired"),
                              api_attempts=result.api_attempts, request_id=result.request_id,
                              save_receipt=result.save_receipt, warning=result.warning,
-                             network_participated=result.network_participated)
+                             network_participated=result.network_participated, trace=result.trace)
         return result
 
     def _record_journal_error(self, exc):
@@ -498,9 +434,9 @@ class TranslationEngine:
                     self._flights.pop(key)
 
     def _translate_owned(self, text, control):
-        # Only network tasks serialize here. A second same-text task rechecks
-        # local stores after the first finishes instead of paying twice.
-        with self._api_lock:
+        # Only confirmed, individually scoped bubbles can run concurrently.
+        parallel = self.receive_workers == 2 and receive_message_scope.get()
+        with self._receive_slots if parallel else self._api_lock:
             local = self._resolve_decision(text)
             if local is not None:
                 return self._recover_decision(text, local)
@@ -524,16 +460,17 @@ class TranslationEngine:
                 self._request.request_id = ""
                 self._request.prices = {"input": self.price_in, "output": self.price_out}
                 self._request.save_receipt = None
-                before = self.api_attempts
+                self._request.trace = None
                 key = self.query_key(text).normalized
             try:
                 result = self._translate_via_api(text, key)
                 with self._state_lock:
                     # Never stamp a response from old credentials/model into
                     # the current L0 context after a live config switch.
-                    if context == (self.api_key, self.endpoint, self.model, self.offline):
+                    if control.context == self.request_context():
                         self._cache_put(text, result)
-                    return result, False, self.api_attempts - before, self._request.request_id, self._request.save_receipt
+                    return (result, False, self._request.attempts, self._request.request_id,
+                            self._request.save_receipt, False, self._request.trace)
             finally:
                 del self._request.context
                 del self._request.purpose
@@ -548,6 +485,7 @@ class TranslationEngine:
                 del self._request.request_id
                 del self._request.prices
                 del self._request.save_receipt
+                del self._request.trace
 
     def _resolve_decision(self, text):
         # Fee scans may touch many files; only exact-index decisions own the
@@ -566,11 +504,33 @@ class TranslationEngine:
             return (("", gate), False, 0)
         local, from_l0 = self._lookup_local(text)
         if local is not None:
-            return local, from_l0, 0
+            trace = {'route': 'cache'} if from_l0 else self._exact_trace(text, local[1])
+            return local, from_l0, 0, "", None, False, trace
         journal = self._journal_local(text)
         if journal is not None:
             return journal
         return None
+
+    def _exact_trace(self, text, source):
+        if source == 'glossary' and self.learning is not None:
+            if self.query_key(text).normalized in self.learning.authority.builtin_keys:
+                return {'route': 'builtin_exact'}
+            return {'route': 'personal_exact'}
+        return {'route': 'cache' if source in {'cache', 'memory', 'learning_cache'} else source}
+
+    def _authority_hit(self, text):
+        if getattr(self, 'target', 'zh-Hans') != 'zh-Hans':
+            return None  # This authority stores a Chinese translation column.
+        local = self.learning.lookup(text)
+        if local is None:
+            return None
+        key = self.query_key(text).normalized
+        if key in self.learning.authority.builtin_keys:
+            stable_phrase = key in self.learning.authority.builtins
+            using_offline = self.offline or self.hard_offline or self.in_local_mode()
+            if not stable_phrase or not using_offline:
+                return None
+        return local
 
     def _is_inactive(self, text):
         return self.learning is not None and self.learning.is_inactive(text)
@@ -586,7 +546,7 @@ class TranslationEngine:
             self._note('cache')
             return cached_l0, True
         if self.learning is not None:
-            local = self.learning.lookup(text)
+            local = self._authority_hit(text)
             if local is not None:
                 source = local[1]
                 self.stats[source] = self.stats.get(source, 0) + 1
@@ -596,6 +556,8 @@ class TranslationEngine:
                         self.glossary_hits.hit(self.query_key(text).normalized)
                     except Exception:
                         pass
+                if self.query_key(text).normalized in self.learning.authority.builtin_keys:
+                    return local, False
                 return self._cache_put(text, local), False
             # Production uses one authority view. Raw memory/cache must not
             # bypass quarantine or metadata checks after a view miss.
@@ -632,13 +594,11 @@ class TranslationEngine:
             result, source = (text, 'pending')
             self.stats['pending'] = self.stats.get('pending', 0) + 1
             self._note('pending')
-        elif not self.api_key:
+        elif not self.api_key and self.endpoint != FREE_ENDPOINT:
             if not self.warned:
                 print('[warn] 未配置 API Key，本地未命中原因只在主面板显示。请在设置中填写自己的密钥或设置 DEEPSEEK_API_KEY。')
                 self.warned = True
             result, source = ('', 'none')
-        elif check_costs and (storage_gate := self._storage_gate(text)):
-            result, source = ('', storage_gate)
         elif check_costs and self._accounting_problem():
             result, source = ('', 'accounting')
         elif self.in_local_mode():
@@ -664,15 +624,9 @@ class TranslationEngine:
                 return None
         return result, source
 
-    def _storage_gate(self, text):
-        """Full scans belong to the API worker, including the final send gate."""
-        if self.review_queue and self.review_queue.gate_new():
-            return 'review_capacity'
-        if self.review_error:
-            return 'review_storage'
-        return self.learning_cache.gate_new(text) if self.learning_cache else ''
-
     def _budget_blocked(self):
+        if self.endpoint == FREE_ENDPOINT:
+            return (False, '')
         if not self.budget_session and (not self.budget_daily):
             return (False, '')
         if self.usage is None:
@@ -691,7 +645,7 @@ class TranslationEngine:
             if getattr(self._request, 'context', None) is not None and not self._request_accounting:
                 if getattr(self._request, 'usage_missing', 0):
                     return True, '当前任务前一次请求缺完整用量，已停止重试以保护预算'
-                inflight = cost_of(self._last_usage, self.price_in, self.price_out) or 0.0
+                inflight = cost_of(self._request.last_usage, self.price_in, self.price_out) or 0.0
                 sess, day = (sess or 0) + inflight, (day or 0) + inflight
         except Exception:
             return (True, '费用台账读取失败，无法确认预算余额')
@@ -702,15 +656,15 @@ class TranslationEngine:
         return (False, '')
 
     def _translate_via_api(self, text: str, key: str):
-        self._last_usage = None
+        self._request.last_usage = None
         started = time.monotonic()
         try:
             raw = self._call(text)
         except Exception as exc:
             raw = f'[翻译失败 {type(exc).__name__}]'
         elapsed_ms = (time.monotonic() - started) * 1000.0
-        tokens = getattr(self, '_last_usage', None)
-        self._last_usage = None
+        tokens = self._request.last_usage
+        self._request.last_usage = None
         return self._finish_api_result(text, key, raw, tokens, elapsed_ms)
 
     def _journal_failure(self, text, reason):
@@ -773,7 +727,8 @@ class TranslationEngine:
                    dict(version=QUALITY_VERSION, reason=self.rules.quality_reason(text, cleaned, self.glossary), checks={}))
         reason = quality['reason']
         self._request.quality = quality
-        self._record_candidate(text, cleaned, quality)
+        if quality.get('risks') and getattr(self._request, 'trace', None) is not None:
+            self._request.trace['risks'] = quality['risks']
         if reason:
             self._journal_failure(text, reason)
             self.gate_rejects[reason] = self.gate_rejects.get(reason, 0) + 1
@@ -783,9 +738,6 @@ class TranslationEngine:
             return (f'[译文质量检查未通过：{reason}]', 'api_failed')
         self.stats['api_ok'] = self.stats.get('api_ok', 0) + 1
         self._note('api', tokens=tokens, elapsed_ms=elapsed_ms, token_src='api' if tokens else 'none')
-        stored = False
-        reason = ''
-        source = 'api'
         if self.learning is not None:
             request_id = getattr(self._request, 'request_id', '')
             recovery_failed = False
@@ -804,22 +756,7 @@ class TranslationEngine:
                 return '', current_gate
             if recovery_failed:
                 return cleaned, 'api_recovery_failed'
-            receipt = self._save_personal_result(text, cleaned, request_id, quality,
-                provenance=dict(model=self.model, origin='translate'))
-            self._request.save_receipt = receipt
-            with self._state_lock:
-                self._refresh_state()
-            return cleaned, 'api' if receipt.saved else 'api_unsaved'
-        if self.memory is not None:
-            stored, reason = self.memory.put(key, cleaned, source='api', original=text, glossary=self.glossary)
-            if not stored:
-                self.gate_rejects[reason] = self.gate_rejects.get(reason, 0) + 1
-                print(f'[info] 质量闸门拦下，不进记忆（{reason}）：{text!r} → {cleaned!r}')
-        if self.local_cache is not None and stored:
-            self.local_cache.put(text, cleaned)
-        if self.pending is not None and self.learning is None:
-            self.pending.add(text, cleaned, source='api', normalized=key, note='' if stored else f'质量闸门：{reason}')
-        return (cleaned, source)
+        return cleaned, 'api'
 
     def in_local_mode(self) -> bool:
         return time.time() < self.local_until
@@ -847,10 +784,10 @@ class TranslationEngine:
                 got = True
         if got:
             self.token_total['calls'] += 1
-            combined = self._last_usage or {}
+            combined = getattr(self._request, 'last_usage', None) or {}
             for field, value in delta.items():
                 combined[field] = combined.get(field, 0) + value
-            self._last_usage = combined
+            self._request.last_usage = combined
 
     def _call_once(self, text: str):
         with self._state_lock:
@@ -870,15 +807,18 @@ class TranslationEngine:
             key, endpoint, model, _ = getattr(self._request, 'context',
                                              (self.api_key, self.endpoint, self.model, self.offline))
             prompt = getattr(self._request, 'prompt', self.system_prompt)
-            from app.translation.terms import hint
-            prompt += hint(text)
             parameters = getattr(self._request, 'parameters', None) or request_parameters(endpoint, model)
+            from app.translation.terms import hint, matching_terms
+            from app.translation.custom_terms import read_custom_terms
+            terms = () if parameters.free_translation or not self.builtins_enabled else matching_terms(
+                text, custom=read_custom_terms(getattr(self, 'terms_root', None)))
+            if parameters.free_translation:
+                key, prompt = '', ''
+            else:
+                prompt += hint(matches=terms)
             self._request.prices = {'input':self.price_in,'output':self.price_out}
         if self._accounting_problem():
             return None, '[消费台账异常，已停止新请求]', False
-        gate = self._storage_gate(text)
-        if gate:
-            return None, _GATE_MARKERS[gate], False
         if self.journal is not None:
             try:
                 self._request.request_id = self.journal.prepare(text, {
@@ -910,18 +850,23 @@ class TranslationEngine:
             self._request.attempts = getattr(self._request, 'attempts', 0) + 1
         if isinstance(control, SharedRequest):
             control.request_started(self._request.request_id, self._request.attempts)
+        from urllib.parse import urlsplit
+        self._request.trace = dict(route='api', service=urlsplit(endpoint).hostname, model=model, terms=terms)
         try:
             response = self.client.request(
                 endpoint=endpoint, api_key=key, model=model,
                 text=text, system_prompt=prompt, timeout=control.timeout(self.TIMEOUT),
+                **({'target_language': getattr(self, 'target', 'zh-Hans'),
+                    'source_language': getattr(self, 'source_language', 'auto')}
+                   if endpoint == FREE_ENDPOINT else {}),
                 max_tokens=parameters.max_tokens, parameters=parameters,
                 retry_status=self.RETRY_STATUS, retry_exceptions=self.RETRY_ON_EXC)
         except Exception as exc:
             response = ApiResponse(reason=f'翻译失败 {type(exc).__name__}；结果未知', outcome_unknown=True)
-        body=response.candidate_text or response.text
-        if body and (response.reason or body.startswith('[') or not self.rules.clean_translation(body)):
-            self._record_candidate(text,self.rules.clean_translation(body) or body,
-                dict(version=QUALITY_VERSION,checks=dict.fromkeys(QUALITY_CHECKS,'not_run'),reason='response_incomplete'))
+        if parameters.free_translation:
+            response = replace(response, usage=dict(prompt_tokens=0, completion_tokens=0, total_tokens=0))
+            if response.outcome_unknown:
+                self._request.trace['failure_detail'] = response.reason
         if not all(type(response.usage.get(field)) is int and response.usage[field] >= 0
                    for field in ('prompt_tokens', 'completion_tokens')):
             self._request.usage_missing = getattr(self._request, 'usage_missing', 0) + 1
@@ -945,7 +890,7 @@ class TranslationEngine:
     def _call(self, text: str) -> str:
         control = getattr(self._request, 'control', RequestControl())
         marker = '[翻译失败 未发起]'
-        max_attempts = min(2, max(1, self.RETRY_MAX + 1))
+        max_attempts = 1 if receive_message_scope.get() else min(2, max(1, self.RETRY_MAX + 1))
         for attempt in range(max_attempts):
             if not control.active():
                 return '[翻译任务已过期]'
@@ -954,8 +899,6 @@ class TranslationEngine:
                     return '[翻译配置已变更]'
             if self._accounting_problem():
                 return '[消费台账异常，已停止新请求]'
-            if self.review_error:
-                return '[审核记录未保存，已停止新请求]'
             if attempt:
                 blocked, why = self._budget_blocked()
                 if blocked:

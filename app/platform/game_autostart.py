@@ -106,7 +106,7 @@ def set_enabled(enabled, root_dir=''):
                 if previous is None:
                     path.unlink()
                 raise
-            return True, '已开启：游戏启动时自动运行助手；登录 Windows 后会继续监听'
+            return True, '已开启：大厅阶段自动运行并提示，退出游戏后自动退出助手；登录 Windows 后继续监听'
         _remove_legacy(root)
         if previous is not None:
             path.unlink()
@@ -162,14 +162,32 @@ def _record_error(root, exc):
 
 def watch(root):
     from app.platform.desktop import GAME_EXE, process_running, translator_is_running
+    from app.runtime.panel_instance import request_exit
     was_running = False
+    launched = None
+    exit_pending = False
     while is_enabled(root) and not _updating():
         running = process_running(GAME_EXE)
-        if running and not was_running and not translator_is_running():
+        if running and not was_running:
+            exit_pending = False
             try:
-                _spawn(root, '--no-panel')
+                if translator_is_running():
+                    request_exit(root, action='game_started')
+                else:
+                    launched = _spawn(root, '--no-panel')
             except OSError as exc:
                 _record_error(root, exc)
+        if was_running and not running:
+            exit_pending = True
+        if exit_pending:
+            try:
+                # Startup may still be publishing its session when the game exits.
+                # Retry only while our launched process is still alive.
+                if request_exit(root) or launched is None or launched.poll() is not None:
+                    exit_pending = False
+            except OSError as exc:
+                _record_error(root, exc)
+                exit_pending = False
         # An intentional assistant exit must not trigger a restart in this game session.
         was_running = running
         time.sleep(POLL_SECONDS)

@@ -21,6 +21,7 @@
     lo/hi/step  int / float 用
     unit     数值单位后缀
 """
+from app.config.providers import PROVIDERS
 
 from app.config.defaults import default_config
 
@@ -30,7 +31,7 @@ __all__ = ["SPEC", "PAGE_ORDER", "BY_KEY", "LIVE_KEYS", "page_of", "defaults",
 PAGE_ORDER = ("常规", "翻译", "词库", "API", "OCR", "浮窗", "高级")
 
 SPEC = [
-    dict(key='provider', page='API', type='choice', options=('deepseek', 'custom'),
+    dict(key='provider', page='API', type='choice', options=tuple(PROVIDERS),
          label='服务商', hint='选择预设填入地址和默认模型；允许修改。', live=False),
     dict(key='send_target', page='翻译', type='choice', options=('en','ru','ja','ko'),
          label='发言译成', hint='确认目标后用于游戏复制发言；未确认的旧偏好不会改变原英语行为。', live=True),
@@ -40,8 +41,8 @@ SPEC = [
          hint='保存目标时更新，用于取消旧任务。', live=False),
     dict(key='input_translate_enabled', page='翻译', type='bool', label='游戏复制中文自动翻译',
          hint='手动复制后翻译并覆盖剪贴板，用户自行粘贴和发送；私有请求台账可保留原文和译文。', live=True),
-    dict(key='receive_target', page='翻译', type='choice', options=('zh-Hans',),
-         label='收到的消息译成', hint='接收英语、俄语、日语和韩语，统一译成中文。', live=False),
+    dict(key='receive_target', page='翻译', type='choice', options=('zh-Hans','en','ru','ja','ko'),
+         label='收到的消息译成', hint='同语种消息只保留原文。重启助手后应用。', live=False),
     dict(key='send_hotkey', page='常规', type='text', label='输入翻译快捷键',
          hint='旧配置兼容字段，不再注册游戏发言快捷键。', live=False),
     dict(key='recognize_hotkey', page='OCR', type='text', label='识别快捷键',
@@ -69,7 +70,7 @@ SPEC = [
     # ---------------- 翻译 ----------------
     dict(key="translate_api", page="翻译", type="bool",
          label="对局内直接调 API 翻译",
-         hint="开启后，仅有效词库未命中才请求接口；合格译文可靠保存后，相同键可本地复用。"
+         hint="开启后，常用语和人工词条未命中时请求接口。译文直接显示，需要时可手动复查。"
               "关闭时本地翻译仍可用，未完成原因只在主面板显示。结果未知或保存失败不自动反复付费请求；"
               "本地复用不等于供应商承诺绝不重复扣费。",
          live=True),
@@ -79,13 +80,15 @@ SPEC = [
          live=False),
     dict(key='close_action', page='常规', type='choice', options=('exit','tray'),
          label='关闭窗口时', hint='退出助手，或收起到托盘继续翻译。', live=False),
+    dict(key='diagnostic_mode', page='常规', type='bool', label='问题诊断模式',
+         hint='关闭时为正常翻译。开启后实时翻译并记录各阶段的脱敏诊断。', live=True),
     dict(key='builtins_enabled', page='词库', type='bool', label='启用内置词表',
          hint='可恢复停用内置及已导出的 builtin 条目；人工词条保持优先，不改写已有数据。',live=True),
 
     # ---------------- API ----------------
     dict(key="api_key", page="API", type="secret",
          label="API Key",
-           hint="输入新密钥后回车保存；留空不修改。环境变量优先于此处保存的密钥。"
+           hint="输入新密钥后保存即可启用。留空沿用当前接口的密钥。"
               "注意：手动保存到 config.json 的密钥会进入完整备份，请勿公开备份文件。",
          live=True),
     dict(key="endpoint", page="API", type="text",
@@ -95,7 +98,7 @@ SPEC = [
     dict(key="model", page="API", type="choice",
          options=("deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash", "deepseek-chat", "deepseek-reasoner"),
          label="模型",
-         hint="新安装默认 deepseek-flash。局内短译对已核验的官方 DeepSeek 模型显式关闭思考，"
+         hint="新安装默认 MyMemory。局内短译对已核验的官方 DeepSeek 模型显式关闭思考，"
               "保持有界输出；自定义兼容接口不添加专用参数。旧模型名保留显示，不自动改配置。",
          live=True),
     dict(key="price_in", page="API", type="float", lo=0.0, hi=100.0, step=0.01,

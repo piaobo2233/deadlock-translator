@@ -95,16 +95,15 @@ class ContinuousUiTests(unittest.TestCase):
         a.interactions.cancel_animation()
         a.interactions.paint(d.parent,C['module_hover'])
         d.list._paint_selection()
-        for button in (d.import_button,*d.tabs.values()):
-            self.assertEqual(button.cget('bg'),button.master.cget('bg'))
-        active=d.tabs['formal']
-        active.event_generate('<Enter>');active.event_generate('<Leave>')
-        self.assertEqual(active.cget('fg'),C['accent'])
-        self.assertEqual(active.cget('bg'),active.master.cget('bg'))
-        pending=[d.parent];hints=[]
+        pending=[d.parent];hints=[];previews=[]
         while pending:
             widget=pending.pop();pending.extend(widget.winfo_children())
             if getattr(widget,'_fixed_surface',False):hints.append(widget)
+            if widget.winfo_class() == 'Button' and '匹配预览' in widget.cget('text'):
+                previews.append(widget)
+        self.assertEqual(len(previews), 1)
+        button=previews[0]
+        self.assertEqual(button.cget('bg'),button.master.cget('bg'))
         self.assertTrue(hints)
         self.assertTrue(all(hint.cget('bg')==C['soft'] for hint in hints))
         for parts in d.list.cards.values():
@@ -112,7 +111,7 @@ class ContinuousUiTests(unittest.TestCase):
         # Refreshing editor content must retain its decorative layer, and all
         # nested frames share two small opaque tiles instead of full bitmaps.
         layer=d.editor.layer
-        d.show(None);a.root.update()
+        d.select(None);a.root.update()
         self.assertTrue(layer.winfo_exists())
         self.assertNotIn(layer,d.editor.winfo_children())
         self.assertLessEqual(len(a.root._paper_tiles),2)
@@ -538,15 +537,11 @@ class ContinuousUiTests(unittest.TestCase):
             for child in widget.winfo_children():
                 yield child
                 yield from descendants(child)
-        actions=[w for w in descendants(self.app.workspace.frames['dictionary'])
-                 if w.winfo_class()=='Button' and w.cget('text') in ('导入','导出')]
-        self.assertEqual(len(actions),2)
-        for action in actions:
-            self.assertTrue(action.winfo_ismapped())
-            self.assertGreater(action.winfo_width(),40)
-            self.assertLessEqual(action.winfo_rootx()+action.winfo_width(),
-                                 self.app.root.winfo_rootx()+self.app.root.winfo_width())
-        self.assertGreater(self.app.dictionary.selector.winfo_width(),80)
+        action = next(w for w in descendants(self.app.workspace.frames['dictionary'])
+                      if w.winfo_class() == 'Button' and w.cget('text') == '＋ 新增术语')
+        self.assertTrue(action.winfo_ismapped())
+        self.assertLessEqual(action.winfo_rootx()+action.winfo_width(),
+                             self.app.root.winfo_rootx()+self.app.root.winfo_width())
 
     def test_liquid_button_keeps_native_activation_and_cancels_animation(self):
         self.open('send')

@@ -8,6 +8,7 @@ provider extensions. Policy changes do not reopen old request fences.
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 import re
+from app.config.providers import FREE_ENDPOINT
 
 TRANSLATION_MAX_TOKENS = 200
 PARAMETER_POLICY_VERSION = "short_translation_v1"
@@ -20,6 +21,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 class RequestParameters:
     max_tokens: int = TRANSLATION_MAX_TOKENS
     thinking: str | None = None
+    free_translation: bool = False
 
     def __post_init__(self):
         if type(self.max_tokens) is not int or not 1 <= self.max_tokens <= 1024:
@@ -34,10 +36,14 @@ class RequestParameters:
         return result
 
     def snapshot(self):
+        if self.free_translation:
+            return {'policy_version': 'mymemory_get_v1'}
         return dict(self.options(), policy_version=PARAMETER_POLICY_VERSION)
 
 
 def request_parameters(endpoint, model, max_tokens=TRANSLATION_MAX_TOKENS):
+    if endpoint == FREE_ENDPOINT:
+        return RequestParameters(max_tokens, free_translation=True)
     try:
         uri = urlsplit(endpoint)
         official = (uri.scheme == "https" and uri.hostname == "api.deepseek.com"
@@ -50,6 +56,13 @@ def request_parameters(endpoint, model, max_tokens=TRANSLATION_MAX_TOKENS):
 
 def validate_parameter_snapshot(params):
     """Accept only this policy's non-sensitive fields in new journal snapshots."""
+    if isinstance(params, dict) and params.get('policy_version') == 'mymemory_get_v1':
+        if (set(params) != {'policy_version', 'model', 'endpoint_fingerprint', 'prompt_fingerprint'}
+                or not isinstance(params['model'], str) or not 1 <= len(params['model']) <= 200
+                or any(not isinstance(params[k], str) or not _DIGEST.fullmatch(params[k])
+                       for k in ('endpoint_fingerprint', 'prompt_fingerprint'))):
+            raise ValueError('Invalid free translation snapshot')
+        return dict(params)
     required = {"policy_version", "model", "endpoint_fingerprint", "prompt_fingerprint",
                 "max_tokens", "temperature", "stream"}
     if (not isinstance(params, dict) or not required <= params.keys()

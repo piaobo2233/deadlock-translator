@@ -1,7 +1,6 @@
 
 import app.platform.desktop as desktop
 import app.runtime.input_scope as input_scope
-import app.translation.policy as chat_policy
 import gc
 import tempfile
 import unittest
@@ -10,8 +9,6 @@ import sys
 from unittest.mock import patch
 
 from gui.lifecycle import PageCallbacks
-from app.storage.requests import fingerprint
-from app.translation.query import QueryKey
 
 
 class FakeRoot:
@@ -236,72 +233,27 @@ probe=tk.Tk();probe.update();probe.destroy()
         self.app.open_page("settings")
         self.assertIn('cost',self.app.page_callbacks._owners.values())
 
-    def test_dictionary_filter_and_restore_preserve_original_entry(self):
-        from app.storage import store
-        path=store.data_path(self.temp.name,'glossary.json')
-        store.save_glossary_file(path, {'unique disabled phrase':store.glossary_entry('停用译文',enabled=False,source='api')})
-        self.app.open_page('dictionary');d=self.app.dictionary
-        d.filter.set('已停用');d.refresh();self.app.root.update()
-        self.assertEqual(len(d.rows),1)
-        d.list.reveal(d.rows[0]['key']).invoke();self.app.root.update()
-        next(w for w in self.widgets() if w.winfo_class()=='Button' and w.cget('text')=='重新启用').invoke()
-        saved=store.load_glossary_file(path)['unique disabled phrase']
-        self.assertTrue(saved['enabled']);self.assertEqual(saved['zh'],'停用译文')
-        self.assertEqual(len(d.rows),0)
-
-    def test_dictionary_actions_are_visible_at_default_window_size(self):
-        from app.storage import store
-        store.save_glossary_file(store.data_path(self.temp.name,'glossary.json'),{'unique':store.glossary_entry('译文')})
-        self.app.open_page('dictionary');d=self.app.dictionary;d.keyword.set('unique');d.refresh()
-        d.list.reveal(d.rows[0]['key']).invoke();self.app.root.update()
-        buttons=[w for w in self.widgets() if w.winfo_class()=='Button' and w.cget('text') in ('保存修改','停用这条')]
-        bottom=self.app.canvas.winfo_rooty()+self.app.canvas.winfo_height()
-        self.assertEqual(len(buttons),2)
-        self.assertTrue(all(w.winfo_rooty()+w.winfo_height()<=bottom for w in buttons))
-
-    def test_dictionary_review_link_embeds_real_editor_and_accepts_transactionally(self):
-        from app.storage import store
-        path=store.data_path(self.temp.name,'pending.json')
-        store.atomic_write_json(store.data_path(self.temp.name,'runtime.json'),dict(review_session_id='fixture-session'))
-        store.save_collection(path,{'together':dict(original='together',translation='一起',source='api',status='pending',
-            version_id=fingerprint(dict(query=QueryKey.from_text('together').as_dict(),translation='一起')),
-            quality_checks=chat_policy._translation_quality_report('together','一起',{}),request_ids=['request'],
-            display_receipt=dict(session_id='a'*32,identity=['b'*32,1,1],request_id='request',at=1))})
-        self.app.open_page('dictionary');d=self.app.dictionary
-        d.tabs['review'].invoke();self.app.root.update()
-        self.assertFalse(any(w.winfo_class()=='Toplevel' for w in self.app.root.winfo_children()))
-        d.list.reveal(d.rows[0]['key']).invoke();self.app.root.update()
-        next(w for w in self.widgets() if w.winfo_class()=='Button' and w.cget('text')=='确认并加入词库').invoke()
-        saved=store.load_collection(path)['together']
-        self.assertEqual(saved['status'],'accepted');self.assertTrue(saved['formal_receipt']['saved'])
-        self.assertEqual(d.tabs['review'].cget('text'),'待审核 0')
-        formal=store.load_glossary_file(store.data_path(self.temp.name,'glossary.json'))['together']
-        self.assertEqual((formal['zh'],formal['quality']),('一起','human_reviewed'))
-
-    def test_pending_count_excludes_archived_and_page_poll_is_cancelled(self):
-        from app.storage import store
-        path = store.data_path(self.temp.name, 'pending.json')
-        rows = {status: dict(original=status, translation='译文', source='api', status=status)
-                for status in ('pending', 'accepted', 'rejected', 'archived')}
-        rows['pending'].update(version_id=fingerprint(dict(query=QueryKey.from_text('pending').as_dict(),translation='译文')),quality_checks=chat_policy._translation_quality_report('pending','译文',{}),request_ids=['request'],
-            display_receipt=dict(session_id='a'*32,identity=['b'*32,1,1],request_id='request',at=1))
-        store.atomic_write_json(store.data_path(self.temp.name,'runtime.json'),dict(review_session_id='fixture-session'))
-        store.save_collection(path, rows)
-        self.app.open_page('dictionary');self.app.root.update()
-        links = [w for w in self.widgets() if w.winfo_class() == 'Button' and str(w.cget('text')).startswith('待审核')]
-        self.assertEqual([w.cget('text') for w in links], ['待审核 1'])
-        pending=set(self.app.page_callbacks._pending)
-        self.assertIn('dictionary',self.app.page_callbacks._owners.values())
+    def test_dictionary_filters_and_keeps_readonly_details_on_reentry(self):
+        self.app.open_page('dictionary')
+        d = self.app.dictionary
+        d.keyword.set('seven')
+        d.refresh()
+        self.assertEqual([row['key'] for row in d.rows], ['seven'])
+        d.list.reveal('seven').invoke()
+        editor = d.draft
         self.app.open_page('settings')
-        self.assertEqual(self.app.page_callbacks._pending,pending)
+        self.app.open_page('dictionary')
+        self.assertIs(d.draft, editor)
+        self.assertEqual(str(d.draft.cget('state')), 'disabled')
 
     def test_dictionary_owns_builtin_switch_and_destroy_cancels_all_callbacks(self):
         from gui import pages
-        from gui.review_queue import open_review
         self.assertNotIn('builtins_enabled',pages._advanced_keys())
-        self.app.open_page('dictionary');open_review(self.app);self.app.root.update()
-        labels=[w.cget('text') for w in self.widgets() if w.winfo_class()=='Label']
-        self.assertEqual(labels.count('内置词表'),1)
+        self.app.open_page('dictionary');self.app.root.update()
+        preview=next(w for w in self.widgets() if w.winfo_class()=='Button' and '匹配预览' in w.cget('text'))
+        preview.invoke();self.app.root.update()
+        labels=[w.cget('text') for w in self.widgets() if w.winfo_class()=='Label' and w.winfo_ismapped()]
+        self.assertEqual(labels.count('使用术语与离线短语'),1)
         self.assertFalse(any(w.winfo_class()=='Toplevel' for w in self.app.root.winfo_children()))
         self.app.root.destroy()
         self.assertFalse(self.app.page_callbacks._pending);self.assertFalse(self.app.window_callbacks._pending)

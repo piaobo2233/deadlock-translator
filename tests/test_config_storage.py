@@ -67,7 +67,8 @@ class ConfigTests(unittest.TestCase):
         self.write({"font_size": 24, "extension": "keep"})
         self.assertTrue(self.repo.save_key(" key "))
         self.assertEqual(store.read_json(self.path),
-                         {"font_size": 24, "extension": "keep", "api_key": "key"})
+                         {"font_size": 24, "extension": "keep", "api_key": "key",
+                          "_api_key_endpoint": "https://api.deepseek.com/chat/completions"})
 
     def test_stale_runtime_snapshot_does_not_clobber_gui_edit(self):
         self.write({"font_size": 15, "width": 300})

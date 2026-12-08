@@ -42,14 +42,14 @@ def mark_complete(root_dir, *, outcome: str) -> bool:
 
 def has_existing_setup(config) -> bool:
     """老用户不再次打断：已有密钥、环境变量密钥，或改过接口地址/模型。"""
-    from app.config.providers import DEEPSEEK
+    from app.config.providers import PRESETS
     if getattr(config, "key_source", "none") in ("config", "environment"):
         return True
     if str(config.get("api_key") or "").strip():
         return True
     endpoint = str(config.get("endpoint") or "").strip()
     model = str(config.get("model") or "").strip()
-    return endpoint != DEEPSEEK["endpoint"] or model != DEEPSEEK["model"]
+    return dict(endpoint=endpoint, model=model) not in (PRESETS['deepseek'], PRESETS['mymemory'])
 
 
 def should_show(root_dir, config) -> bool:

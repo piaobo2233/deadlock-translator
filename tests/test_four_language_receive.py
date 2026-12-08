@@ -171,11 +171,11 @@ class FourLanguageTests(unittest.TestCase):
         finally:
             ocr._RECEIVE_MODEL = previous
 
-    def test_retired_directions_do_not_silently_confirm_english(self):
+    def test_receiving_target_does_not_confirm_an_unavailable_sending_target(self):
         raw = dict(receive_target='ja', send_target='de', send_target_confirmed=True,
                    send_target_revision='old', unknown={'keep': 1})
         result, _ = normalize_config(raw)
-        self.assertEqual(result['receive_target'], 'zh-Hans')
+        self.assertEqual(result['receive_target'], 'ja')
         self.assertEqual(result['send_target'], 'en')
         self.assertFalse(result['send_target_confirmed'])
         self.assertEqual(result['send_target_revision'], '')

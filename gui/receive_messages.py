@@ -8,6 +8,9 @@ from gui.theme import COLORS as C
 
 
 def display_label(row):
+    if row.get('source') == '原文':
+        return {'same_language': '原文已保留 · 与接收目标同语种',
+                'language_uncertain': '原文已保留 · 语种待确认'}.get(row.get('reason'), '原文待复核')
     if not row.get('successful', True):
         from app.presentation.reasons import LABELS
         return '翻译未完成：' + LABELS.get(row.get('reason'), '原因无法判断')
@@ -46,7 +49,7 @@ class ReceiveMessages:
         for key, label, command in (
                 ('original', '复制原文', lambda: self.copy('original')),
                 ('translation', '复制译文', lambda: self.copy('translation')),
-                ('expand', '展开／收起全文', self.expand), ('review', '错译处理', self.review),
+                ('expand', '展开／收起全文', self.expand),
                 ('latest', '返回最新', self.latest)):
             button = app.th.button(actions, label, command)
             self.buttons[key] = button
@@ -82,7 +85,7 @@ class ReceiveMessages:
 
     def repaint_actions(self):
         row = self.rows.get(self.selected, {})
-        for key in ('original', 'translation', 'expand', 'review'):
+        for key in ('original', 'translation', 'expand'):
             enabled = bool(row.get(key if key in {'original', 'translation'} else 'original'))
             self.buttons[key].configure(state='normal' if enabled else 'disabled')
 
@@ -92,7 +95,10 @@ class ReceiveMessages:
             original = original if len(original) <= 220 else original[:220]+'…〔选中后展开全文〕'
             translation = translation if len(translation) <= 220 else translation[:220]+'…〔选中后展开全文〕'
         clock = time.strftime('%H:%M:%S', time.localtime(row.get('at', 0)))
-        return f'{clock}  {display_label(row)}\n原文：{original}\n译文：{translation or "暂无译文"}\n\n'
+        value = f'{clock}  {display_label(row)}\n原文：{original}'
+        if row.get('source') != '原文':
+            value += f'\n译文：{translation or "暂无译文"}'
+        return value + '\n\n'
 
     def reconcile(self, rows):
         self.view.mark_set('reading_anchor', '@0,0')
@@ -155,22 +161,3 @@ class ReceiveMessages:
         bounds = self.view.tag_ranges('message_' + self.selected)
         if bounds:self.view.yview(bounds[0])
         self.track_scroll()
-
-    def review(self):
-        row = self.rows.get(self.selected, {})
-        from app.storage.review_queue import ReviewQueue
-        from app.translation.query import normalize_query
-        service = ReviewQueue(store.data_path(self.app.root_dir, 'pending.json'),
-                              store.data_path(self.app.root_dir, 'glossary.json'))
-        try:
-            match = next((item for item in service.items() if row.get('request_id')
-                and row['request_id'] in item.get('request_ids', [])
-                and normalize_query(row['original']) == normalize_query(item['original'])
-                and row.get('translation') == item.get('api_translation', item.get('translation'))), None)
-        except (OSError, ValueError, TypeError):match = None
-        if match and (match.get('status') != 'pending' or service.reviewable(match)):
-            self.app.open_page('dictionary')
-            self.app.dictionary.pick('review' if match['status'] == 'pending' else 'processed')
-            self.app.dictionary.list.choose(match['key'])
-        else:
-            self.app.set_status('没有可核对的审核来源或显示回执；可在词库中手动添加／修改，本操作未请求 API。', C['warn'])

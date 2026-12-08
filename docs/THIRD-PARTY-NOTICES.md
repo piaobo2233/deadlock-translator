@@ -1,5 +1,9 @@
 # 第三方组件、技术来源与许可
 
+## 1.3.0-rc.8 词库参考
+
+感谢同频（DeadlockTranslate）贡献者。锁语用[同频扩展词表](https://github.com/jinganwushideng/deadlock-translate/blob/340e8854312786131155c7ed7d12935ab23274ae/scripts/term_extensions.py)和[术语用例](https://github.com/jinganwushideng/deadlock-translate/blob/340e8854312786131155c7ed7d12935ab23274ae/tests/terms-cases.json)筛选常见缩写、俄语短报点和少量别名，并在锁语内维护对应译法、匹配和回归用例。上游项目原创内容按 [GPL-3.0-only 及署名声明](https://github.com/jinganwushideng/deadlock-translate/blob/340e8854312786131155c7ed7d12935ab23274ae/NOTICE)发布。官方术语来自用户自己的游戏安装，随锁语交付的源码不包含上游生成的 Valve 本地化词库。
+
 ## 1.2.1
 
 项目新版本整体及新增原创修改采用 [GPL-3.0-only](../LICENSE)，保留[历史 MIT 权利](LICENSE-SCOPE.md)与所有第三方原许可。字体固定为 ttkbootstrap 2.2.3 源码内的 Bootstrap Icons 字体（内部版本 1.0）；字体、映射、度量及原声明已逐字节核对，精确版本输入、SHA-256 与源码映射见[字体来源](licenses/ttkbootstrap-icons/PROVENANCE.md)。不推断上游未记载的独立字体发布标签。

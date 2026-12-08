@@ -1,6 +1,6 @@
 # 发布说明与检查
 
-下载和版本说明见 [GitHub 最新正式版](https://github.com/piaobo2233/deadlock-translator/releases/latest)。[1.0.1](v1.0.1.md)、[1.0.0](v1.0.0.md)、[beta.1](v1.0.0-beta.1.md)、[test.3](v1.0.0-test.3.md)、[test.2](v1.0.0-test.2.md) 和 [test.1](v1.0.0-test.1.md) 为历史记录，原标签及附件保留。
+下载和版本说明见 [GitHub 最新正式版](https://github.com/piaobo2233/deadlock-translator/releases/latest)。[1.3.0](v1.3.0.md)、[1.2.1](v1.2.1.md)、[1.0.1](v1.0.1.md)、[1.0.0](v1.0.0.md)、[beta.1](v1.0.0-beta.1.md)、[test.3](v1.0.0-test.3.md)、[test.2](v1.0.0-test.2.md) 和 [test.1](v1.0.0-test.1.md) 为历史记录，原标签及附件保留。
 
 后续每个版本统一使用下列结构；历史记录保留原始测试事实：
 

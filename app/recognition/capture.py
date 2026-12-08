@@ -113,7 +113,7 @@ def iter_ocr_source(interval: float = 0.4, threshold: int = 2,
                     frame_provider=None, screen_size=None, multilingual=True,
                     capture_config=None, recognition_gate=None, adaptive=True,
                     capture_changed=lambda: False, capture_ready=lambda: None,
-                    receive_target='zh-Hans'):
+                    receive_target='zh-Hans', diagnosis=None):
     """屏幕 OCR 抓取源 —— 聊天不在日志里，只能看屏幕。
 
     每 interval 秒截一次「头像栏下方」那块区域；找气泡 → OCR → 多帧投票。
@@ -565,6 +565,8 @@ def iter_ocr_source(interval: float = 0.4, threshold: int = 2,
                     boxes = detect_chat_bubbles(img)
             elif stats is not None:
                 stats['frame_detection_reused'] = stats.get('frame_detection_reused', 0) + 1
+            if diagnosis is not None and diagnosis.enabled:
+                diagnosis.frame(len(boxes))
             if not boxes:
                 recovered=ocr.recover_receive_backend()
                 if recovered is not None and capture_owner is not None and not capture_owner(recovered):
@@ -627,7 +629,7 @@ def iter_ocr_source(interval: float = 0.4, threshold: int = 2,
                 if prev_text is not None:
                     quick = ""
                     for _kind, _t in ocr.ocr_variants(img, b, screen=(sw, sh), region=body,
-                            **({'include_chinese': True} if receive_target != 'zh-Hans' else {}),
+                            include_chinese=True,
                             **({'max_workers': 1} if cadence else {})):
                         quick = _t or ""
                         quick_read = _t or None
@@ -668,9 +670,10 @@ def iter_ocr_source(interval: float = 0.4, threshold: int = 2,
                 from app.recognition.source import FrameSourceReadings
                 def read_source(text,deadline):
                     evidence = ocr.source_evidence(img, body, text, scale=sh/ocr.REF_H,
-                        captured_at=captured_at, origin=(x0,y0), deadline=deadline)
+                        captured_at=captured_at, origin=(x0,y0), deadline=deadline,
+                        **({'retain_png': False} if diagnosis is not None else {}))
                     from app.recognition.source import for_text
-                    return for_text(evidence, text, allow_chinese=receive_target != 'zh-Hans')
+                    return for_text(evidence, text, allow_chinese=True)
                 frame_sources = FrameSourceReadings(read_source,
                     lambda text: ocr.source_model_key(text, multiline=body.line_count > 1))
                 def verify_body(text):
@@ -688,12 +691,12 @@ def iter_ocr_source(interval: float = 0.4, threshold: int = 2,
                     and same_glyphs(last_script[0].mask,current_body.mask) else '')
                 try:
                     decision = select_candidate(ocr.ocr_variants(img, b, screen=(sw, sh), region=body,
-                        **({'include_chinese':True} if receive_target != 'zh-Hans' else {}),
+                        include_chinese=True,
                         deadline=first_seen_at+4.0, preferred_read=quick_read,
                         **({'language_hint':language_hint} if language_hint else {}),
                         **({'max_workers': 1} if cadence else {})), glossary, selection_rules,
                         verify_body=verify_body if message_snapshots else None,
-                        skip_chinese=receive_target == 'zh-Hans')
+                        skip_chinese=False)
                 finally:
                     if stats is not None:
                         stats['ocr_active'] = False
@@ -710,6 +713,9 @@ def iter_ocr_source(interval: float = 0.4, threshold: int = 2,
                     if quick_read is not None:
                         stats['preferred_frame_reused'] = stats.get('preferred_frame_reused', 0) + 1
                 if not decision.accepted:
+                    if diagnosis is not None and diagnosis.enabled:
+                        diagnosis.rejected(decision.reason, has_text=bool(tried),
+                                           evidence=early_evidence[-1] if early_evidence else None)
                     if decision.reason == 'native_chinese':
                         if stats is not None:
                             stats['native_chinese_filtered']=stats.get('native_chinese_filtered',0)+1
@@ -856,7 +862,7 @@ def iter_ocr_source(interval: float = 0.4, threshold: int = 2,
                             continue
                         if early_evidence:
                             from app.recognition.source import for_text
-                            readings = [for_text(value, candidate.text) for value in early_evidence]
+                            readings = [for_text(value, candidate.text, allow_chinese=True) for value in early_evidence]
                             evidence = next((value for value in readings if value.verified), readings[0])
                         else:
                             prior_hits = frame_sources.hits

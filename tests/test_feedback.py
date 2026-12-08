@@ -17,6 +17,11 @@ class FeedbackTests(unittest.TestCase):
         content=feedback.report(self.root)
         for secret in ('fixture-private-file-key','private-config','private-player','private chat','old chat history'):
             self.assertNotIn(secret,content)
+        log = self.root/'data/run.log'
+        log.write_text(log.read_text(encoding='utf-8')+
+                       '[10:00:02] [chat] Player: [warn] SecretChatError OCR fixture\n',encoding='utf-8')
+        content = feedback.report(self.root)
+        self.assertNotIn('SecretChatError',content)
         self.assertIn('ValueError',content);self.assertIn('legacy-model',content)
         target=Path(self.temp.name)/'feedback.zip';feedback.export(self.root,target,content)
         with zipfile.ZipFile(target) as archive:
@@ -60,7 +65,7 @@ class FeedbackTests(unittest.TestCase):
             translation_unavailable={'source_unverified':2,'api_failed':1,'private-reason':4},
             ui_status='private-ui-text'))
         content=feedback.report(self.root)
-        summary=json.loads(content.split('\n',1)[1].split('\n\n最近运行',1)[0])
+        summary=feedback.diagnostic_snapshot(self.root)
         self.assertEqual(summary['版本'],'1.0.0-beta.2')
         diagnostic=summary['诊断']
         self.assertEqual(diagnostic['recognition_ocr'],dict(backend='cli',last_failure='OSError',
@@ -73,6 +78,38 @@ class FeedbackTests(unittest.TestCase):
         for secret in ('private-count-name','private-stage-text','private-stage',
                        'private-ocr-text','private-reason','private-ui-text'):
             self.assertNotIn(secret,content)
+
+    def test_one_click_bundle_has_structured_diagnostics_and_no_private_fields(self):
+        from app.runtime.diagnostics import record
+
+        self.assertTrue(record(self.root,'translation','failed',code='api-test',
+                               provider='deepseek',http_status=401))
+        mark = feedback.mark_problem(self.root)
+        (self.root/'data/chatlog.jsonl').write_text(
+            json.dumps(dict(at=time.time(),text='private-player-text'))+'\n',encoding='utf-8')
+        with patch('gui.feedback.bundle_directory',return_value=self.root/'reports'):
+            target = feedback.export_diagnostics(self.root)
+        with zipfile.ZipFile(target) as archive:
+            self.assertEqual(set(archive.namelist()), {'反馈诊断.txt','状态.json','阶段事件.jsonl','阅读说明.txt'})
+            status = json.loads(archive.read('状态.json'))
+            self.assertEqual(status['最近问题']['title'],'DeepSeek 拒绝密钥（HTTP 401）')
+            self.assertEqual(status['最近问题']['action'],'api')
+            self.assertEqual(status['问题标记时间'],mark)
+            events = [json.loads(line) for line in archive.read('阶段事件.jsonl').splitlines()]
+            self.assertEqual(events[-1]['http_status'],401)
+            self.assertIn('距问题标记秒',events[-1])
+            for name in archive.namelist():
+                payload = archive.read(name).decode()
+                self.assertNotIn('private-player-text',payload)
+                self.assertNotIn('fixture-private-file-key',payload)
+
+    def test_stage_summary_distinguishes_ocr_from_render_and_ignores_stale_failures(self):
+        now = time.time()
+        stages = {'events':[dict(stage='ocr', reason='no_ocr', at=now-3)]}
+        self.assertEqual(feedback.recent_problem({},stages,[],now=now)['stage'],'OCR')
+        stages['events'].append(dict(stage='display',state='render_failed',reason='layout_unavailable',at=now-2))
+        self.assertIn('浮层空间不足',feedback.recent_problem({},stages,[],now=now)['title'])
+        self.assertEqual(feedback.recent_problem({},stages,[],now=now+3600),{})
 
     def test_malformed_ocr_diagnostics_do_not_export_unrecognized_strings(self):
         self.assertEqual(feedback.ocr_diagnostics('private-text'),{})
@@ -88,7 +125,7 @@ class FeedbackTests(unittest.TestCase):
             recognition_evidence=dict(images_saved=2,failures=1,last_failure='OSError',
                 path='private location',original='private original'),translate_requests=1))
         content=feedback.report(self.root)
-        summary=json.loads(content.split('\n',1)[1].split('\n\n最近运行',1)[0])
+        summary=feedback.diagnostic_snapshot(self.root)
         diagnostic=summary['诊断']
         self.assertEqual(diagnostic['recognition_capture']['chat_area_clipped_skipped'],2)
         self.assertEqual(diagnostic['recognition_capture']['visual_drop_confirmation_expired'],1)

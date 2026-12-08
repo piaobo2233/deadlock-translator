@@ -16,20 +16,16 @@ def connection_button(parent, app, config, *, status_parent=None):
     results = queue.Queue()
     tested = [None]
     tested_revision = [0]
+    tested_source = ['']
     status = text(status_parent or parent, app.th, '', small=True, muted=True, wraplength=700,justify='left')
     def effective_config():
-        snapshot = config()
-        # Match runtime precedence even while testing an unsaved endpoint/model draft.
-        from gui.pages import _load_config
-        active = _load_config(app.root_dir)
-        if active.key_source == 'environment':
-            snapshot['api_key'] = active['api_key']
-        return snapshot
+        return config()
     def signature(snapshot):
-        return tuple(snapshot.get(k) for k in ('endpoint','model','api_key','translate_api'))
+        return tuple(snapshot.get(k) for k in ('endpoint','model','api_key','translate_api','_test_key_source'))
     def run():
         snapshot = effective_config()
         tested[0] = signature(snapshot)
+        tested_source[0] = snapshot.get('_test_key_source', '')
         tested_revision[0] = getattr(app,'_api_revision',0)
         button.configure(state='disabled')
         status.configure(text='正在测试…')
@@ -56,17 +52,29 @@ def connection_button(parent, app, config, *, status_parent=None):
                 status.configure(text='接口已改变，测试结果已过期',fg=C['warn'])
             else:
                 from gui.api_help import failure_help
-                from gui.pages import _load_config
-                current = _load_config(app.root_dir)
-                kind = '已保存配置测试' if tested[0] == signature(current) else '草稿测试（尚未应用）'
+                source = tested_source[0]
+                kind = {'draft': '输入框密钥测试（尚未保存）', 'config': '已保存密钥测试',
+                        'environment': '环境变量密钥测试', 'free': '免密钥服务测试'}.get(source, '当前接口测试')
                 stamp = time.strftime('%H:%M:%S')
-                message = f'{stamp} {kind}：{why}' + ('' if ok else '\n'+failure_help(why))
+                message = f'{stamp} {kind}：{why}' + ('' if ok else '\n'+failure_help(why, source))
+                from app.runtime.diagnostics import http_status, record
+                active = effective_config()
+                provider = next((name for name, preset in providers.PRESETS.items()
+                                 if preset['endpoint'] == active.get('endpoint')), 'custom')
+                record(app.root_dir, 'translation', 'completed' if ok else 'failed',
+                       code='api-test', provider=provider, http_status=http_status(why))
                 app._api_last_test = dict(signature=tested[0],text=message,ok=ok)
                 status.configure(text=message,fg=C['ok'] if ok else C['err'])
     previous = getattr(app,'_api_last_test',None)
     if previous and previous['signature'] == signature(effective_config()):
         status.configure(text=previous['text'],fg=C['ok'] if previous['ok'] else C['err'])
-    app.connection_controls = dict(button=button,status=status)
+    def invalidate():
+        previous = getattr(app, '_api_last_test', None)
+        if previous and previous['signature'] != signature(effective_config()):
+            app._api_last_test = None
+            status.configure(text='配置已改动，请重新测试', fg=C['warn'])
+    app.connection_controls = dict(button=button,status=status,invalidate=invalidate)
+    return invalidate
 
 
 

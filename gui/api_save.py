@@ -27,17 +27,18 @@ def persist_api_draft(app, *, provider_key: str, model: str, endpoint: str, key:
     try:
         for name, setting in patch.items():
             _value(name, setting, p.settings_spec.BY_KEY[name])
-        if value and not repo.save_key(value):
-            raise OSError("密钥写入失败")
-        if not repo.save(patch):
-            raise OSError("模型写入失败")
+        from app.config.providers import FREE_ENDPOINT
+        if patch['endpoint'] == FREE_ENDPOINT:
+            value = ''
+        if not repo.save_api_profile(patch, value):
+            raise OSError("接口配置写入失败")
         disk = store.read_json(repo.path, None)
         if (not isinstance(disk, dict)
                 or any(disk.get(name) != setting for name, setting in patch.items())
                 or (value and disk.get("api_key") != value)):
             raise OSError("写后核对不一致")
     except (OSError, ValueError, TypeError) as exc:
-        app.set_status(f"保存失败：{exc}；草稿保留，可重试（部分字段可能已保存）",
+        app.set_status(f"保存失败：{exc}；草稿保留，可重试",
                        p.COLORS["err"])
         return False, str(exc)
     return True, ""

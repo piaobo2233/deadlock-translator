@@ -24,7 +24,6 @@ from app.runtime.pipeline import TranslationPipeline
 from app.runtime.processor import TranslationProcessor
 from app.storage import store
 from app.storage.learning_cache import LearningReceipt
-from app.translation.query import QueryKey
 from app.translation.client import ApiResponse
 from app.translation.client import parse_response
 from app.translation.control import RequestControl
@@ -325,21 +324,20 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual((engine._flights, pipe._groups), ({}, {}))
         engine.client.request.assert_called_once()
 
-    def test_shared_save_failure_keeps_one_reply_then_only_recovers_disk(self):
-        learning = LearnedGlossary(self.path)
-        engine = self.engine(learning=learning)
+    def test_shared_reply_uses_journal_without_writing_personal_entries(self):
+        engine = self.engine(learning=LearnedGlossary(self.path))
         self.slow_client(engine)
-        with patch('app.translation.learning.store.update_glossary_file', return_value=False):
+        with patch('app.translation.learning.store.update_glossary_file') as save:
             pipe = self.pipeline(engine, lambda: self.after_request(self.candidate("together", 2)))
             self.local_finished(pipe)
             self.release.set()
             messages = self.outputs(pipe)
-            self.assertTrue(all(m.successful and "保存失败" in m.translated for m in messages))
+            self.assertEqual([m.translated for m in messages], ["一起行动", "一起行动"])
             self.assertEqual([m.source_tag for m in messages], ["API", "API"])
             self.assertEqual(engine.journal.read("together")["state"], "validated")
-        self.assertTrue(engine.translate_result("together").save_receipt.saved)
+            self.assertEqual(engine.translate_result("together").api_attempts, 0)
+            save.assert_not_called()
         engine.client.request.assert_called_once()
-        self.assertEqual(engine.journal.read("together")["state"], "validated")
 
     def test_manual_edit_between_fanout_members_wins_without_second_request(self):
         engine = self.engine(learning=LearnedGlossary(self.path))
@@ -605,7 +603,7 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual([m.bubble_id for m in self.outputs(pipe)], [1])
         engine.client.request.assert_called_once()
 
-    def test_late_qualified_response_is_learned_but_not_displayed_after_disappearance(self):
+    def test_late_qualified_response_is_recorded_but_not_displayed_after_disappearance(self):
         engine = self.engine(learning=LearnedGlossary(self.path))
         self.slow_client(engine)
         current = threading.Event()
@@ -616,13 +614,15 @@ class SchedulingTests(unittest.TestCase):
         current.clear()
         self.release.set()
         self.assertEqual(self.outputs(pipe), [])
-        self.assertEqual(engine.stats["api_ok"], 1)  # Qualified/learned, independently of display.
+        self.assertEqual(engine.stats["api_ok"], 1)  # Accounting is independent of display.
         self.assertEqual(self.stats.get("translation_completed", 0), 0)
         self.assertNotIn("translated_bubble", self.stats)
-        self.assertEqual(engine.learning_cache.read()[QueryKey.from_text('together').fingerprint]['translation'],'一起行动')
+        self.assertEqual(engine.journal.read('together')['result']['translation'], '一起行动')
+        self.assertFalse(Path(self.path).exists())
         restarted = self.engine(learning=LearnedGlossary(self.path))
         restarted.client.request = Mock(side_effect=AssertionError("Paid request"))
-        self.assertEqual(restarted.translate_result("together").source, "glossary")
+        self.assertEqual(restarted.translate_result("together").source, "cache")
+        restarted.client.request.assert_not_called()
 
     def test_network_queue_eviction_explains_live_message_without_requesting_it(self):
         engine = self.engine(glossary={"gg": "打得好"})

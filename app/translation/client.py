@@ -6,6 +6,8 @@ from the durable preparation. The caller owns retries.
 
 from dataclasses import dataclass, field
 import json
+from html import unescape
+from urllib.parse import urlencode
 import urllib.error
 import urllib.request
 from app.translation.parameters import TRANSLATION_MAX_TOKENS, request_parameters
@@ -23,6 +25,44 @@ RETRY_EXCEPTIONS = frozenset({
     "ConnectionAbortedError", "ConnectionRefusedError", "IncompleteRead",
     "RemoteDisconnected", "SSLError", "CertificateError"})
 TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+
+def free_request(endpoint, text, target, source='auto'):
+    from app.recognition.languages import contains_han, receive_language, script_model
+    if len(text.encode('utf-8')) > 500:
+        raise ValueError('免费通道单句上限为 500 字节，可切换其他服务')
+    if source == 'auto':
+        source = receive_language(text)
+        if source == 'mixed':
+            script = {'rus': 'ru', 'jpn': 'ja', 'kor': 'ko'}.get(script_model(text))
+            source = 'en' if target == script or target == 'zh-Hans' and not script else (
+                script or ('zh-Hans' if contains_han(text) else 'en'))
+        elif not source:
+            source = 'zh-Hans' if contains_han(text) else 'en'
+    source = 'zh-CN' if source == 'zh-Hans' else source
+    target = 'zh-CN' if target == 'zh-Hans' else target
+    query = urlencode({'langpair': f'{source}|{target}', 'q': text})
+    return urllib.request.Request(f'{endpoint}?{query}')
+
+
+def parse_free_response(data):
+    if not isinstance(data, dict):
+        return ApiResponse(reason='免费服务响应格式错误')
+    if data.get('quotaFinished') in (True, 'true') or str(data.get('responseStatus')) == '429':
+        return ApiResponse(reason='免费额度已用完（HTTP 429），可稍后重试或切换服务')
+    body = data.get('responseData')
+    if str(data.get('responseStatus')) != '200' or not isinstance(body, dict):
+        return ApiResponse(reason='免费服务未返回有效译文')
+    value = body.get('translatedText')
+    if not isinstance(value, str) or not value.strip():
+        return ApiResponse(reason='免费服务返回空译文')
+    value = unescape(value).strip()
+    if not value:
+        return ApiResponse(reason='免费服务返回空译文')
+    return ApiResponse(text=value, finish_reason='stop',
+                       usage=dict.fromkeys(TOKEN_FIELDS, 0))
+
+
 _FINISH_REASONS = {
     "length": "译文被截断（finish=length），请检查模型输出限额",
     "content_filter": "API 拒绝返回译文",
@@ -85,7 +125,8 @@ def parse_response(data):
 class ChatCompletionClient:
     def request(self, *, endpoint, api_key, model, text, system_prompt,
                 timeout=12.0, max_tokens=TRANSLATION_MAX_TOKENS, retry_status=RETRY_STATUS,
-                retry_exceptions=RETRY_EXCEPTIONS, parameters=None):
+                retry_exceptions=RETRY_EXCEPTIONS, parameters=None, target_language='zh-Hans',
+                source_language='auto'):
         try:
             expected = request_parameters(endpoint, model, max_tokens)
             if parameters is not None and parameters != expected:
@@ -100,23 +141,38 @@ class ChatCompletionClient:
         #     同一个 except，被标成 outcome_unknown —— 而那个状态没有自动出口，
         #     等于因为一个本地错误把这句话永久封了。
         try:
-            request = urllib.request.Request(
-                endpoint, data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"})
+            if expected.free_translation:
+                try:
+                    request = free_request(endpoint, text, target_language, source_language)
+                except ValueError as exc:
+                    return ApiResponse(reason=str(exc))
+            else:
+                request = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"),
+                                                 headers={"Content-Type": "application/json"})
+                request.add_unredirected_header("Authorization", f"Bearer {api_key}")
         except (TypeError, ValueError) as exc:
             return ApiResponse(reason=f"翻译请求构造失败（{type(exc).__name__}），未发起接口请求")
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
+            if expected.free_translation and exc.code == 429:
+                return ApiResponse(reason='免费服务已限流或额度用完（HTTP 429），可稍后重试或手动切换服务')
             unknown = exc.code in UNKNOWN_STATUS
             detail = ("；结果未知，未自动重发" if unknown
                       else "（请求本身有问题，已停止重试）" if exc.code == 400 else "")
             return ApiResponse(reason=f"翻译失败 HTTP {exc.code}{detail}",
-                               retryable=(exc.code in retry_status and not unknown),
+                               retryable=(not expected.free_translation and exc.code in retry_status and not unknown),
                                outcome_unknown=unknown)
         except Exception as exc:
             name = type(exc).__name__
+            if expected.free_translation:
+                cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                kind = type(cause).__name__
+                detail = {'gaierror': 'DNS 解析失败', 'TimeoutError': '响应超时',
+                          'SSLCertVerificationError': 'TLS 证书验证失败'}.get(kind, kind)
+                return ApiResponse(reason=f'MyMemory 连接失败（{detail}），本次未获得译文',
+                                   outcome_unknown=True)
             # urllib cannot prove that a failed transport never reached the
             # supplier. Retrying a timeout/reset can purchase the same task twice.
             return ApiResponse(reason=f"翻译失败 {name}；结果未知，未自动重发",
@@ -133,4 +189,4 @@ class ChatCompletionClient:
                 reason=f"翻译接口返回的不是有效 JSON（{type(exc).__name__}）；"
                        "响应已到达，结果未知，未自动重发",
                 outcome_unknown=True)
-        return parse_response(data)
+        return parse_free_response(data) if expected.free_translation else parse_response(data)

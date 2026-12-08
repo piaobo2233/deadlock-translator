@@ -44,6 +44,34 @@ def script_model(text):
     return ''
 
 
+_ENGLISH_CHAT = frozenset(('i we you he she they the is are be have has need was will can '
+                           'what where who please don’t don\'t not wait hold defend attack push '
+                           'fall retreat back help respawn go stop thanks together regroup follow '
+                           'left right mid lane').split())
+_CHINESE_CHAT = frozenset('吗吧这那们边没该请让过来从还会进动尝连觉话个对别后')
+_CHINESE_PHRASE = re.compile('一起|等我|大招|中路|守左|守右|左路|右路|先打|先退')
+
+
+def receive_language(text):
+    """Conservative same-language identification for verified chat bodies."""
+    # Segment Latin chat next to Han without changing OCR admission rules.
+    words = {word.casefold() for word in latin_words(re.sub(r'[\u3400-\u9fff]', ' ', text))}
+    english = bool(words & _ENGLISH_CHAT) or bool(words & {'omw', 'ult'}) or bool(
+        re.search(r'\bmy\s+bad\b', text, re.I))
+    script = script_model(text)
+    if script:
+        return 'mixed' if english else {'jpn': 'ja', 'kor': 'ko', 'rus': 'ru'}[script]
+    if contains_han(text):
+        if english:
+            return 'mixed'
+        han = [char for char in text if contains_han(char)]
+        if len(han) >= 2 and (set(han) & _CHINESE_CHAT or _CHINESE_PHRASE.search(text)):
+            return 'zh-Hans'
+    elif english:
+        return 'en'
+    return ''
+
+
 def clean_ocr_spacing(text):
     if script_model(text) == 'jpn':
         # Japanese OCR APIs differ in inter-character spacing. Korean spaces

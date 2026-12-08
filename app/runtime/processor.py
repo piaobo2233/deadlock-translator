@@ -13,8 +13,9 @@ from app.runtime.events import PipelineStage
 from app.runtime.messages import ChatCandidate, DisplayMessage
 from app.runtime.timing import RECEIVE_TIMEOUT
 from app.translation.results import TranslationResult, TranslationStatus
-from app.translation.query import QueryKey
-from app.recognition.languages import native_chinese
+from app.translation.query import QueryKey, message_scope
+from app.storage.recognition_evidence import RecognitionEvidenceLog
+from app.recognition.languages import receive_language
 
 SOURCE_TAGS = {"glossary": "词汇库", "memory": "记忆", "api": "API",
                "learning_cache": "学习缓存",
@@ -27,13 +28,12 @@ NEEDS_API = object()
 class TranslationProcessor:
     def __init__(self, translator, *, is_chinese, chatlog, matchlog, stats,
                  health, seen_limit=2048, clock=time, log=print,
-                 evidence_log=None, require_evidence=False):
+                 evidence_log=None, require_evidence=False, record_variants=True):
         if seen_limit < 1:
             raise ValueError("seen_limit must be positive")
         self.translator = translator
         target = getattr(translator, 'target', 'zh-Hans')
         self.receive_target = target if isinstance(target, str) else 'zh-Hans'
-        self.is_chinese = is_chinese
         self.chatlog = chatlog
         self.matchlog = matchlog
         self.stats = stats
@@ -42,6 +42,7 @@ class TranslationProcessor:
         self.clock = clock
         self.log = log
         self.evidence_log, self.require_evidence = evidence_log, require_evidence
+        self.record_variants = record_variants
         self._seen = OrderedDict()
         self._lock = threading.RLock()
         self.counters = {"pending": 0, "failed": 0}
@@ -67,42 +68,58 @@ class TranslationProcessor:
         if not self._claim(candidate):
             return None
         try:
-            if self.receive_target != 'zh-Hans' and candidate.evidence is not None:
+            if candidate.evidence is not None:
+                # Already verified symbol-only input has no language. Never grant
+                # OCR admission by comparing two empty normalized readings.
+                if (candidate.evidence.verified and candidate.evidence.reading == candidate.text
+                        and candidate.text in ('??', '!!')):
+                    self.capture_evidence(candidate)
+                    return self._original_only(candidate, 'language_uncertain')
                 from app.recognition.source import for_text
                 candidate = replace(candidate, evidence=for_text(candidate.evidence, candidate.text, allow_chinese=True))
-            if self.receive_target == 'zh-Hans' and candidate.evidence is not None and candidate.evidence.reason == 'native_chinese':
-                self.capture_evidence(candidate)
-                self.trace(candidate, 'admission', reason='native_chinese', api_allowed=False)
-                self._increment('native_chinese_skipped')
-                self.log('[ocr ] 原图为纯中文正文，已跳过，不调用 API')
-                return None
-            if self.receive_target == 'zh-Hans' and (native_chinese(candidate.text) or self.is_chinese(candidate.text)):
-                self._record(self.chatlog, candidate.text, "chinese", box=candidate.position)
-                self._increment("chinese_skipped")
-                return None
             self.capture_evidence(candidate)
+            source = candidate.evidence
+            verified = source.verified if source is not None else not self.require_evidence
+            language = receive_language(candidate.text) if verified else ''
+            if language == self.receive_target:
+                return self._original_only(candidate, 'same_language')
+            if source is not None and source.reason == 'native_chinese':
+                # The independent Han reading contradicts this candidate.
+                self.trace(candidate, 'admission', reason=source.reason, api_allowed=False)
+                return None
             if not callable(getattr(type(self.translator), "try_local_result", None)):
                 result = None
             else:
                 try:
-                    result = self.translator.try_local_result(candidate.text)
+                    with message_scope(RecognitionEvidenceLog.key(candidate)):
+                        result = self.translator.try_local_result(candidate.text)
                 except Exception as exc:
                     result = self._error_result(exc)
             if result is not None:
                 return self._finish(candidate, result)
-            source = candidate.evidence
             if (source is not None and not source.verified) or (self.require_evidence and source is None):
                 self._increment('source_unverified')
                 self.trace(candidate, 'admission', reason=source.reason if source else 'source_missing', api_allowed=False)
                 self.log('[ocr ] 原图正文复核不足，未发起 API 请求')
                 return self._finish(candidate, TranslationResult('', 'none', TranslationStatus.UNAVAILABLE,
                     reason='原图正文复核不足，未发起 API 请求', reason_code='source_unverified'))
-            self.trace(candidate, 'admission', api_allowed=True)
+            if not language and len(candidate.text.strip()) < 4:
+                return self._original_only(candidate, 'language_uncertain')
+            self.trace(candidate, 'admission', api_allowed=True, language=language or 'unknown',
+                       target=self.receive_target)
             return NEEDS_API
         except Exception:
             with self._lock:
                 self._seen.pop(candidate.dedup_key, None)
             raise
+
+    def _original_only(self, candidate, reason):
+        self.trace(candidate, 'admission', reason=reason, api_allowed=False,
+                   language=receive_language(candidate.text) or 'unknown', target=self.receive_target)
+        self._increment('recognized_original_only')
+        self._record(self.chatlog, candidate.text, "recognized", reason_code=reason, box=candidate.position)
+        result = TranslationResult('', 'original', TranslationStatus.UNAVAILABLE, reason_code=reason)
+        return self._display(candidate, '', '原文', successful=False, result=result)
 
     def complete(self, candidate, control=None):
         """API worker rechecks local stores through the engine before requesting."""
@@ -110,12 +127,19 @@ class TranslationProcessor:
             if callable(getattr(type(self.translator), "translate_result", None)):
                 kwargs = {"control": control} if control is not None and callable(
                     getattr(type(self.translator), "try_local_result", None)) else {}
-                result = self.translator.translate_result(candidate.text, **kwargs)
+                with message_scope(RecognitionEvidenceLog.key(candidate)):
+                    result = self.translator.translate_result(candidate.text, **kwargs)
             else:
                 result = TranslationResult.from_legacy(*self.translator.translate(candidate.text))
         except Exception as exc:
             result = self._error_result(exc)
+        self._record_api_result(candidate, result)
         return self._finish(candidate, result)
+
+    def _record_api_result(self, candidate, result):
+        observe = getattr(self.evidence_log, 'api_result', None)
+        if callable(observe):
+            observe(candidate, result)
 
     def capture_evidence(self, candidate):
         if self.evidence_log is not None:
@@ -135,12 +159,13 @@ class TranslationProcessor:
                     "subscription_result"))
 
     def request_key(self, candidate):
-        return QueryKey.from_text(candidate.text), self.translator.request_context()
+        return QueryKey.from_text(candidate.text), self.translator.request_context(), RecognitionEvidenceLog.key(candidate)
 
     def reserve_group(self, group):
         if not group.candidates:
             return TranslationResult.from_legacy("", "internal_error")
-        return self.translator.reserve_request(group.text, group, group.key[1])
+        with message_scope(group.key[2]):
+            return self.translator.reserve_request(group.text, group, group.key[1])
 
     def release_group(self, group):
         if group.reservation is not None:
@@ -150,9 +175,14 @@ class TranslationProcessor:
         if not group.candidates:
             return TranslationResult.from_legacy("", "internal_error")
         try:
-            return self.translator.translate_reserved(group.text, group.reservation)
+            with message_scope(group.key[2]):
+                result = self.translator.translate_reserved(group.text, group.reservation)
         except Exception as exc:
             return self._error_result(exc)
+        candidate = next(iter(group.candidates), None)
+        if candidate is not None:
+            self._record_api_result(candidate, result)
+        return result
 
     def deliver_group(self, work, result):
         try:
@@ -220,7 +250,7 @@ class TranslationProcessor:
             failed = result.status is TranslationStatus.FAILED
             self._record(self.chatlog, c.text, "rejected" if failed else "pending",
                          **association,
-                         reason=reason, box=c.position, variants=c.variants)
+                         reason=reason, box=c.position, variants=c.variants if self.record_variants else None)
             with self._lock:
                 self.counters["failed" if failed else "pending"] += 1
             return self._display(c, f"⚠ {reason}", "API" if result.network_participated or result.api_attempts else "", successful=False, result=result)
@@ -233,7 +263,7 @@ class TranslationProcessor:
                      out=translated, box=c.position, who=c.who, channel=c.channel)
         self._record(self.chatlog, c.text, "translated", source=tag,
                      **association,
-                     out=translated, box=c.position, variants=c.variants)
+                     out=translated, box=c.position, variants=c.variants if self.record_variants else None)
         visible = translated + (f"\n⚠ {result.warning}" if result.warning else "")
         return self._display(c, visible, tag, result=result)
 
@@ -245,4 +275,5 @@ class TranslationProcessor:
                               result.reason_code if result is not None else '',
                               c.identity.first_seen_at if c.identity and c.identity.clock_domain == 'monotonic' else None,
                               c.identity.first_seen_at + RECEIVE_TIMEOUT if c.identity and c.identity.clock_domain == 'monotonic'
-                              and c.identity.first_seen_at is not None else None)
+                              and c.identity.first_seen_at is not None else None,
+                              result.trace if result is not None else None)

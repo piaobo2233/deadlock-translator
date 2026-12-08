@@ -1,9 +1,14 @@
 """Small official-name dictionary; sentences receive references, never word splicing."""
+from collections import defaultdict
+from functools import lru_cache
 import re
 from app.game_data.service import catalogue
+from app.translation.community_terms import COMMUNITY_TERMS
+from app.recognition.languages import contains_han
 
 # These names also have ordinary meanings. Let sentence context decide.
 AMBIGUOUS=frozenset(('seven','lash','mirage','warden','grey','ivy','inferno','haze','paradox','pocket','dynamo','vindicta'))
+_WORD = re.compile(r'[a-z0-9_]+')
 def records(root=None):
     try:
         rows = (catalogue('terms') if root is None else catalogue('terms', root))['terms']
@@ -21,17 +26,145 @@ def records(root=None):
 def _clear():
     from app.game_data.service import _activated
     _activated.cache_clear()
+    _index.cache_clear()
 
 
 records.cache_clear = _clear
 
-def exact_terms(root=None):
-    return {row['english'].casefold():row['chinese'] for row in records(root)
+def exact_terms(root=None, *, rows=None):
+    return {row['english'].casefold():row['chinese'] for row in (records(root) if rows is None else rows)
             if row['english'].casefold() not in AMBIGUOUS and len(row['english'])>2}
 
-def hint(sentence):
-    matches=[row for row in records() if re.search(r'(?<![\w])'+re.escape(row['english'])+r'(?![\w])',sentence,re.I)]
-    if not matches:return ''
-    matches=sorted(matches,key=lambda row:len(row['english']),reverse=True)[:10]
-    return '\n游戏官方术语参考（结合句意使用，普通词或数字用法不要强行替换）：\n'+ '\n'.join(
-        row['english']+' = '+row['chinese'] for row in matches)
+
+def community_references():
+    return ({'english': alias or chinese, 'chinese': chinese if alias else english,
+             'aliases': [chinese, english, alias] if alias else [chinese, english],
+             'category': '社区口语', 'source': 'community', 'canonical': english}
+            for english, chinese, alias, _ in COMMUNITY_TERMS)
+
+
+def glossary_reference_groups(official_records, *, custom=None):
+    """Browse one row per term, including its official name and community aliases."""
+    groups = {}
+    for entry in official_records:
+        canonical = entry['english']
+        groups[canonical.casefold()] = dict(
+            key=canonical.casefold(), original=canonical, official_name=canonical,
+            translation=entry['chinese'], source='official',
+            cat=entry.get('category', ''), aliases=[])
+    for entry in community_references():
+        canonical = entry['canonical']
+        group = groups.setdefault(canonical.casefold(), dict(
+            key=canonical.casefold(), original=canonical, official_name=canonical,
+            translation='', source='community', cat='社区口语', aliases=[]))
+        group['aliases'].extend(name for name in entry['aliases']
+                                if name and name.casefold() != canonical.casefold()
+                                and name != group['translation'] and name not in group['aliases'])
+    for key, row in (custom or {}).items():
+        group = groups.get(key, {})
+        aliases = dict.fromkeys([*group.get('aliases', ()), group.get('original'), group.get('translation'),
+                                 *row['aliases']])
+        groups[key] = dict(key=key, original=row['english'], official_name=group.get('official_name', ''),
+                           translation=row['chinese'], source='custom', cat=group.get('cat', ''),
+                           aliases=[name for name in aliases if name and name not in (row['english'], row['chinese'])])
+    for key in sorted(groups):
+        group = groups[key]
+        if not group['translation']:
+            group['translation'] = ' / '.join(group['aliases'])
+        yield group
+
+
+def _latin_spans(name, sentence):
+    pattern = r'(?<![a-z0-9_])' + re.escape(name) + r'(?![a-z0-9_])'
+    if name.casefold() == 'seven':
+        pattern += r'(?![ -]+(?:secs?|seconds?|mins?|minutes?|players?|people|times?|souls?)\b)'
+    elif name.casefold() == 'pocket':
+        pattern = r'(?<!your )(?<!my )(?<!his )(?<!her )(?<!the )(?<!a )' + pattern
+    return re.finditer(pattern, sentence, re.I)
+
+
+@lru_cache(maxsize=4)
+def _index(pairs):
+    by_word, by_prefix = defaultdict(list), defaultdict(list)
+    for english, chinese in pairs:
+        word = _WORD.search(english.casefold())
+        if word:
+            by_word[word.group()].append((english, chinese))
+        by_prefix[chinese[:2]].append((english, chinese))
+    names = {english.casefold(): chinese for english, chinese in pairs}
+    return dict(by_word), dict(by_prefix), names
+
+
+def official_index(official_records=None):
+    if official_records is None:
+        official_records = records()
+    return _index(tuple((row['english'], row['chinese']) for row in official_records))
+
+
+def matching_terms(sentence, *, official_records=None, custom=None):
+    by_word, by_prefix, names = official_index(official_records)
+    words = dict.fromkeys(_WORD.findall(sentence.casefold()))
+    candidates = []
+    for word in words:
+        for english, chinese in by_word.get(word, ()):
+            for hit in _latin_spans(english, sentence):
+                candidates.append((hit.span(), english, (english, chinese)))
+    has_han = contains_han(sentence)
+    if has_han:
+        for i, char in enumerate(sentence):
+            prefixes = (char, sentence[i:i+2]) if i+1 < len(sentence) else (char,)
+            for prefix in prefixes:
+                for english, chinese in by_prefix.get(prefix, ()):
+                    if not sentence.startswith(chinese, i):
+                        continue
+                    if len(chinese) == 1 and not re.match(
+                            r'(?:在|去|守|推|没大|开大|残血|消失|来了|回城)', sentence[i+1:]):
+                        continue
+                    if english.casefold() == 'pocket' and chinese == '口袋':
+                        prefix = sentence[max(0, i-8):i]
+                        if not re.search(r'(?:集火|盯住|守住|救下|保护|对面(?:有|是)?|我方(?:有)?)\s*$', prefix):
+                            continue
+                    candidates.append(((i, i+len(chinese)), english, (english, chinese)))
+    for canonical, chinese, alias, trigger in COMMUNITY_TERMS:
+        hits = list(_latin_spans(alias, sentence)) if alias else []
+        if has_han:
+            hits.extend(re.finditer(trigger or re.escape(chinese), sentence))
+        for hit in hits:
+            matched = chinese if trigger else hit.group()
+            label = names.get(canonical.casefold(), chinese)
+            candidates.append(((hit.end()-len(matched), hit.end()), canonical,
+                               (matched, f'{canonical}（{label}）')))
+    custom = custom or {}
+    for key, row in custom.items():
+        names_to_match = dict.fromkeys((row['english'], row['chinese'], *row['aliases']))
+        for name in names_to_match:
+            if key in names and (name.casefold() == key or name == names[key]):
+                continue
+            if len(name) == 1 and name.casefold() != sentence.strip().casefold():
+                continue
+            for hit in _latin_spans(name, sentence):
+                candidates.append((hit.span(), key, (name, row['chinese'])))
+    # Prefer full actions to contained aliases. A concept needs only one hint.
+    candidates.sort(key=lambda item: (item[0][0]-item[0][1], item[1].casefold() not in custom))
+    selected, occupied = {}, []
+    for (start, end), canonical, pair in candidates:
+        if any(start < right and end > left for left, right in occupied):
+            continue
+        occupied.append((start, end))
+        key = canonical.casefold()
+        row = custom.get(key)
+        if row:
+            pair = (sentence[start:end], f"{row['english']}（{row['chinese']}）")
+        selected.setdefault(key, pair)
+        if len(selected) == 10:
+            break
+    return tuple(selected.values())
+
+
+def hint(sentence=None, *, matches=None):
+    if matches is None:
+        matches = matching_terms(sentence)
+    if not matches:
+        return ''
+    return '\nDeadlock 专名与社区口语参考。按目标语言和上下文使用，保留否定、数字、方向与时间：\n'+ '\n'.join(
+        english+' = '+chinese for english, chinese in matches)

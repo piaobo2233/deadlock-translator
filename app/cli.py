@@ -188,6 +188,14 @@ def dispatch(args, config):
                 page = "cost"
             else:
                 page = "home"
+        # Updates reopen an independent panel after stopping the watcher.
+        # That entry returns before the translator bootstrap can restore it.
+        if not args.parent_pid:
+            from app.platform import launcher
+            try:
+                launcher.upgrade_owned_autostart(input_scope.APP_DIR)
+            except OSError as exc:
+                print(f'[warn] 游戏监听恢复失败：{type(exc).__name__}；可在设置中重新切换游戏联动启动')
         return app_mod.run(input_scope.APP_DIR, initial=page, parent_pid=args.parent_pid)
 
     return None

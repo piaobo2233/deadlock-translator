@@ -63,6 +63,7 @@ class DisplayMessage(NamedTuple):
     reason_code: str = ""
     first_seen_at: float | None = None
     display_deadline: float | None = None
+    trace: dict | None = None
 
     def overlay_payload(self):
         return (self.who, self.text, self.translated, self.channel,

@@ -9,7 +9,8 @@ from app.runtime.processor import TranslationProcessor
 from app.storage import store
 from app.storage.pending import PendingReview
 from app.storage.usage import HitCounter, UsageStats
-from app.translation.builtins import DEFAULT_GLOSSARY
+from app.translation.builtins import DEFAULT_GLOSSARY, OCR_VOCABULARY
+from app.translation.glossary import merge_glossary
 from app.translation.learning import LearnedGlossary
 import app.cli as cli
 import app.config.service as config_service
@@ -24,7 +25,6 @@ import app.runtime.reporting as reporting
 import app.storage.chatlog as chat_logs
 import app.translation.desktop_engine as desktop_translation
 import app.translation.local_cache as cache_store
-import app.translation.local_glossary as local_glossary
 import app.translation.memory as memory_store
 import app.translation.policy as chat_policy
 import collections
@@ -117,10 +117,15 @@ def main() -> int:
     if not config.get("api_key"):
         if config_service.ensure_config_template():
             print(f"[info] 已生成配置模板：{input_scope.CONFIG_PATH}")
-        print("[warn] 没找到 API Key，本地词库仍可翻译；未命中原因在主面板显示。")
-        print(f'       把 DeepSeek Key 填进 {input_scope.CONFIG_PATH} 的 "api_key" 字段，重开即可。')
+        from app.config.providers import FREE_ENDPOINT
+        if config['endpoint'] != FREE_ENDPOINT:
+            print("[warn] 当前服务缺少密钥，可在翻译接口页填写或选择免费免密钥服务。")
 
-    glossary = local_glossary.load_glossary(builtins_enabled=config.get('builtins_enabled',True))
+    glossary = merge_glossary({}, builtins_enabled=config.get('builtins_enabled', True))
+    if config.get('builtins_enabled', True):
+        from app.translation.terms import official_index
+        official_index()
+    recognition_words = dict(OCR_VOCABULARY, **glossary)
     # AuthorityView now decides legacy eligibility without rewriting its files.
     # Keep this compatibility object for statistics/old APIs, not re-auditing
     # reviewed short phrases into persistent tombstones at the next timer save.
@@ -167,7 +172,8 @@ def main() -> int:
         budget_session=config.get("budget_session", 0.0),
         budget_daily=config.get("budget_daily", 0.0),
         allow_popup=not (args.headless or args.simulate),
-        learning=LearnedGlossary(input_scope.GLOSSARY_PATH, DEFAULT_GLOSSARY),
+        target=config.get('receive_target', 'zh-Hans'),
+        learning=LearnedGlossary(input_scope.GLOSSARY_PATH, DEFAULT_GLOSSARY, include_personal=False),
     )
     # 现场统计：让「钱花在哪、有没有漏抓」变成可查的数据，而不是靠估。
     # 抓取层和翻译层都会往这个 dict 里累加，退出时汇总打印。
@@ -205,6 +211,8 @@ def main() -> int:
     config["_notice_queue"] = ui_notices
     from app.recognition.region import RecognitionGate
     recognition_gate = RecognitionGate(config.get('recognition_mode', 'realtime'))
+    from app.runtime.diagnostic_session import DiagnosticSession
+    evidence_log = DiagnosticSession(input_scope.APP_DIR, enabled=config.get('diagnostic_mode', False))
     region_capture = None
     overlay = None
     receive_multilingual = bool(config.get('experimental_multilingual', True))
@@ -227,10 +235,11 @@ def main() -> int:
                                    multilingual=receive_multilingual, capture_config=config,
                                    receive_target=getattr(translator, 'target', 'zh-Hans'),
                                    recognition_gate=recognition_gate,
-                                   glossary=glossary, exclude=None, only_in_game=False,
+                                   glossary=recognition_words, exclude=None, only_in_game=False,
                                    debug=bool(getattr(args, "ocr_debug", False)),
                                    tesseract_path=str(config.get("tesseract", "") or ""),
                                    stats=stats, chatlog=chatlog, dump_dir="",
+                                   diagnosis=evidence_log,
                                    allow_popup=False,
                                    # [!] 传**副本**：起始状态与实机一致（保真度不损失），
                                    #     但回放期间自动学到的"静态 UI 位置"只落在这个
@@ -267,12 +276,13 @@ def main() -> int:
                                    threshold=max(3, int(config.get("ocr_votes", 3))),
                                    multilingual=receive_multilingual,
                                    receive_target=getattr(translator, 'target', 'zh-Hans'),
-                                   glossary=glossary,
+                                   glossary=recognition_words,
                                    exclude=overlay_rects,
                                    only_in_game=bool(config.get("only_in_game", True)),
                                    debug=bool(getattr(args, "ocr_debug", False)),
                                    tesseract_path=str(config.get("tesseract", "") or ""),
-                                   stats=stats, chatlog=chatlog,
+                                   stats=stats, chatlog=chatlog if args.ocr_debug else None,
+                                   diagnosis=evidence_log,
                                    dump_dir=str(config.get("dump_dir", "") or "") if args.ocr_debug else '',
                                    allow_popup=not (args.headless or args.simulate),
                                    static_blacklist=static_ui,
@@ -296,17 +306,16 @@ def main() -> int:
     print("[info] 托盘右键：打开面板、暂停、恢复或退出助手")
 
     runtime_health = RuntimeHealth()
-    from app.storage.recognition_evidence import RecognitionEvidenceLog
-    evidence_log = RecognitionEvidenceLog(input_scope.APP_DIR)
     from app.runtime.review_session import ReviewSession
     review_session = ReviewSession()
     processor = TranslationProcessor(
         translator, is_chinese=chat_policy.is_chinese, chatlog=chatlog, matchlog=matchlog,
         stats=stats, health=runtime_health, evidence_log=evidence_log,
-        require_evidence=not bool(args.simulate))
+        require_evidence=not bool(args.simulate), record_variants=bool(args.ocr_debug))
     from app.runtime.timing import RECEIVE_TIMEOUT
     pipeline = TranslationPipeline(
         make_source, processor, health=runtime_health, paused=live_state.is_paused,
+        network_workers=translator.receive_workers,
         stop_event=capture_stop, reliable=args.once and not args.replay_realtime, task_timeout=RECEIVE_TIMEOUT,
         is_current=lambda candidate: (bool(args.simulate) or bool(args.replay) or
                    (not config.get("only_in_game", True) or desktop.game_in_foreground()))
@@ -340,6 +349,7 @@ def main() -> int:
         if not pipeline.stop():
             runtime_health.record(PipelineStage.TRANSLATE, "shutdown_timeout", error=True)
             print("[warn] 停止等待已结束，仍有 OCR/API 调用正在收尾。")
+        evidence_log.close()
         if pipeline.finished:
             live_state._LIVE['con'] = None
             live_state._LIVE['pulse'] = None
@@ -429,7 +439,8 @@ def run():
     # 输入沙箱必须先于迁移和日志，防止模拟/回放写入真实用户数据。
     # 日志在数据迁移之后建立，跨进程轮转由日志模块协调。
     input_scope._configure_input_mode(sys.argv[1:])
-    _moved = [] if input_scope._DIAGNOSTIC_ROOT else store.migrate_root_data(input_scope._app_dir())
+    _moved = [] if input_scope._DIAGNOSTIC_ROOT else store.migrate_root_data(
+        input_scope._app_dir(), preserve_glossary=True)
     if _moved:
         print(f"[info] 数据已迁入 data\\：{'、'.join(_moved)}")
 

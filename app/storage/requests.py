@@ -18,7 +18,7 @@ from pathlib import Path
 
 from app.storage import store
 from app.storage.locking import config_lock
-from app.translation.query import QueryKey
+from app.translation.query import QueryKey, receive_message_scope
 from app.translation.parameters import validate_parameter_snapshot
 
 
@@ -96,6 +96,8 @@ def attempt_cost(attempt):
     """Only explicit response usage and the original price establish an estimate."""
     if attempt.get("cancelled_before_http") is True:
         return "cancelled", None
+    if 'response_at' in attempt and attempt.get('params', {}).get('policy_version') == 'mymemory_get_v1':
+        return 'known_estimate', 0.0
     usage, prices = attempt["usage"], attempt["prices"]
     if "response_at" not in attempt or not all(k in usage for k in ("prompt_tokens", "completion_tokens")):
         return "unknown", None
@@ -124,6 +126,8 @@ class RequestJournal:
         self.query_scope = dict(query_scope or {})
 
     def query_key(self, text):
+        if 'domain' not in self.query_scope and (scope := receive_message_scope.get()):
+            return QueryKey.from_text(text, domain='deadlock-message-' + scope, **self.query_scope)
         return QueryKey.from_text(text, **self.query_scope)
 
     def path(self, text):

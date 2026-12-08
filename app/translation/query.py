@@ -4,6 +4,19 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+receive_message_scope = ContextVar('receive_message_scope', default='')
+
+
+@contextmanager
+def message_scope(scope):
+    token = receive_message_scope.set(scope)
+    try:
+        yield
+    finally:
+        receive_message_scope.reset(token)
 
 NORMALIZATION_VERSION = 1
 _WHITESPACE = re.compile(r"\s+")

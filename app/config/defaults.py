@@ -1,15 +1,15 @@
 """The only source of persistent defaults (no environment or filesystem reads)."""
 
 from copy import deepcopy
+from app.config.providers import PRESETS
 
 CONFIG_SCHEMA = 1
 RETIRED_UI_KEYS = frozenset(("hold_key", "position", "auto_settings", "show_original", "dev_key_fallback", "realtime_learn"))
 
 DEFAULT_CONFIG = {
     "api_key": "",
-    "endpoint": "https://api.deepseek.com/chat/completions",
-    "model": "deepseek-flash",
-    "provider": "deepseek",
+    **PRESETS["mymemory"],
+    "provider": "mymemory",
     "send_target": "en",
     "send_target_confirmed": False,
     "send_target_revision": "",
@@ -18,6 +18,7 @@ DEFAULT_CONFIG = {
     "recognize_hotkey": "Ctrl+R",
     "auto_send": True,
     "recognition_mode": "realtime",
+    "diagnostic_mode": False,
     "experimental_multilingual": True,
     "input_translate_enabled": False,
     "capture_region": {},

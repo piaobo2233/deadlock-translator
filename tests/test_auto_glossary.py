@@ -67,16 +67,17 @@ class AutoGlossaryTests(unittest.TestCase):
         self.assertTrue(merged)
         self.assertEqual(store.load_glossary_file(str(self.path)), {})
 
-    def test_qualified_result_is_formal_and_restart_never_pays_again(self):
-        e = self.engine()
-        result = e.translate_result('wait for me')
-        self.assertTrue(result.successful)
-        row = store.load_glossary_file(str(self.path))['wait for me']
-        self.assertEqual((row['source'], row['zh']), ('api', '等等我'))
-        self.assertEqual(row['request_id'], result.request_id)
-        restarted = self.engine()
-        self.assertEqual(restarted.translate_result('wait for me').source, 'glossary')
-        restarted.client.request.assert_not_called()
+    def test_successes_stay_out_of_formal_and_review_stores(self):
+        from app.translation.query import message_scope
+        engine = self.engine()
+        for i in range(10):
+            with message_scope(str(i)):
+                result = engine.translate_result(f'please wait for our teammate {i}')
+                self.assertTrue(result.successful, result.reason)
+                self.assertEqual(engine.translate_result(f'please wait for our teammate {i}').api_attempts, 0)
+        self.assertEqual(engine.client.request.call_count, 10)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.path.with_name('pending.json').exists())
 
     def test_rejected_response_never_enters_personal_dictionary(self):
         e = self.engine()
@@ -84,14 +85,17 @@ class AutoGlossaryTests(unittest.TestCase):
         self.assertFalse(e.translate_result('wait for me').successful)
         self.assertEqual(store.load_glossary_file(str(self.path)), {})
 
-    def test_formal_write_failure_recovers_from_journal_without_http(self):
-        e = self.engine()
-        with patch('app.translation.learning.store.update_glossary_file', return_value=False):
-            result = e.translate_result('wait for me')
-        self.assertTrue(result.successful)
-        self.assertFalse(result.save_receipt.saved)
-        restarted = self.engine()
-        recovered = restarted.translate_result('wait for me')
-        self.assertTrue(recovered.successful)
-        restarted.client.request.assert_not_called()
-        self.assertEqual(store.load_glossary_file(str(self.path))['wait for me']['zh'], '等等我')
+    def test_same_bubble_recovers_from_receipt_new_bubble_translates_again(self):
+        from app.translation.query import message_scope
+        with message_scope('first'):
+            engine = self.engine()
+            result = engine.translate_result('wait for me')
+            self.assertTrue(result.successful)
+            self.assertIsNone(result.save_receipt)
+            restarted = self.engine()
+            self.assertTrue(restarted.translate_result('wait for me').successful)
+            restarted.client.request.assert_not_called()
+        with message_scope('second'):
+            self.assertTrue(restarted.translate_result('wait for me').successful)
+            restarted.client.request.assert_called_once()
+        self.assertFalse(self.path.exists())

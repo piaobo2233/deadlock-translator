@@ -73,6 +73,8 @@ def normalize_config(raw):
             invalid.append(key)
     if 'capture_calibration' in invalid:
         result['_capture_calibration_error'] = True
+    if 'endpoint' in invalid:
+        result['translate_api'] = False
     if 'send_target' in invalid:
         result['send_target_confirmed'] = False
         result['send_target_revision'] = ''

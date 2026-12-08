@@ -6,6 +6,7 @@ from copy import deepcopy
 from app.config.defaults import default_config, RETIRED_UI_KEYS
 from app.config.validation import normalize_config
 from app.config.credentials import is_key_placeholder
+from app.config.providers import DEEPSEEK, FREE_ENDPOINT
 from app.storage import store
 from app.storage.locking import config_lock
 
@@ -34,14 +35,21 @@ class ConfigRepository:
             if os.path.exists(self.path):
                 self.log("[warn] config.json 无法读取，使用默认设置；原文件保持不动。")
             raw = {}
+        env = os.environ if environment is None else environment
+        env_key = str(env.get("DEEPSEEK_API_KEY") or "").strip()
+        if 'endpoint' not in raw and (env_key or any(raw.get(k) for k in ('api_key', 'provider', 'model'))):
+            raw = dict(provider='deepseek', **DEEPSEEK) | raw
         config, invalid = normalize_config(raw)
         if invalid:
             # Report field names only: invalid values may themselves be credentials.
             self.log("[warn] 配置字段无效，已使用安全值：" + ", ".join(invalid))
-        env = os.environ if environment is None else environment
-        env_key = str(env.get("DEEPSEEK_API_KEY") or "").strip()
+        bound = raw.get('_api_key_endpoint', raw.get('endpoint'))
+        if config['endpoint'] == FREE_ENDPOINT or bound != config['endpoint']:
+            config['api_key'] = ''
         source = "config" if config["api_key"] else "none"
-        if env_key:
+        prefer_saved = bool(config['api_key'] and raw.get('_api_key_prefer_saved') is True)
+        if env_key and not prefer_saved and config['endpoint'] in (
+                DEEPSEEK['endpoint'], 'https://api.deepseek.com/v1/chat/completions'):
             config["api_key"] = env_key
             source = "environment"
         return RuntimeConfig(config, key_source=source)
@@ -78,6 +86,8 @@ class ConfigRepository:
                    and key not in RETIRED_UI_KEYS and (key not in baseline or value != baseline[key])}
 
         def update(raw):
+            if 'endpoint' in changes and raw.get('api_key'):
+                raw.setdefault('_api_key_endpoint', raw.get('endpoint', DEEPSEEK['endpoint']))
             raw.update(changes)
             return True
         saved = self._change(update)
@@ -91,6 +101,20 @@ class ConfigRepository:
             return False
         def update(raw):
             raw["api_key"] = str(value or "").strip()
+            raw['_api_key_endpoint'] = raw.get('endpoint', DEEPSEEK['endpoint'])
+            return True
+        return self._change(update)
+
+    def save_api_profile(self, patch, key):
+        """Bind the key to its destination in the same atomic write as the endpoint."""
+        if is_key_placeholder(key):
+            return False
+        def update(raw):
+            if raw.get('api_key') and '_api_key_endpoint' not in raw:
+                raw['_api_key_endpoint'] = raw.get('endpoint', DEEPSEEK['endpoint'])
+            if key and patch['endpoint'] != FREE_ENDPOINT:
+                raw.update(api_key=key, _api_key_endpoint=patch['endpoint'], _api_key_prefer_saved=True)
+            raw.update(patch)
             return True
         return self._change(update)
 
@@ -111,7 +135,10 @@ class ConfigRepository:
         added = []
 
         def update(raw):
-            for key, value in default_config().items():
+            defaults = default_config()
+            if 'endpoint' not in raw and any(raw.get(k) for k in ('api_key','provider','model')):
+                defaults.update(provider='deepseek', **DEEPSEEK)
+            for key, value in defaults.items():
                 if key not in raw:
                     raw[key] = value
                     added.append(key)

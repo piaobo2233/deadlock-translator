@@ -1,18 +1,13 @@
 from gui.appearance import help_text
 """Task pages using existing configuration, translation and storage services."""
-import csv
-import json
 from pathlib import Path
 
-import app.translation.glossary_ops as glossary_ops
 from app.storage import store
-from app.storage.review_queue import ReviewQueue
+from app.config.providers import FREE_ENDPOINT, PROVIDERS, draft_config, provider_label
 from gui.theme import COLORS as C
-from gui.appearance import EntryCards, panel, text, heading, section, module, bordered_button, placeholder
+from gui.appearance import EntryCards, panel, text, heading, section, module, placeholder
 
-MODELS = ('deepseek-flash', 'deepseek-v4-pro')
-SOURCE_NAMES = {'api':'API 翻译','builtin':'内置词表','official':'本机官方术语','user':'我的词条','user_corrected':'人工审核','import':'导入'}
-STATUS_NAMES = {'pending':'待审核','accepted':'已接受','edited':'已修改','rejected':'已忽略'}
+SOURCE_NAMES = {'official': '本机官方术语', 'community': '社区口语', 'custom': '自定义术语'}
 
 
 def frame(parent, th):
@@ -145,7 +140,7 @@ def build_translation(parent, app):
         button=th.button(runbar,label,lambda page=page:app.open_page(page))
         help_for(button,{'recognition':'打开识别与显示，检查识别范围并使用测试功能。',
             'api':'打开翻译接口，配置并检查联网翻译。',
-            'settings':'打开设置中的诊断与反馈，可预览日志、选择截图并导出反馈包。'}[page])
+            'settings':'打开设置中的反馈与排查，可查看最近问题并导出脱敏诊断包。'}[page])
         button.pack(side='left',padx=(8,0))
     app.run_controls=dict(button=run_button,action=run_action)
     from gui.receive_messages import ReceiveMessages
@@ -154,7 +149,8 @@ def build_translation(parent, app):
     _,controls=p._row(receive_options,th,'联网翻译',app=app)
     config=p._load_config(app.root_dir)
     p._switch(app,controls,'translate_api',config)
-    text(receive_options,th,'英语 / 俄语 / 日语 / 韩语 → 中文',small=True,muted=True).pack(anchor='w')
+    from gui.game_settings import language_control
+    language_control(receive_options,app,'receive_target','收到的消息译成（重启后生效）',config)
     button,body,toggle=fold(receive_options, app, '诊断详情', build_diagnostics)
     app.diagnostic_controls=dict(button=button,body=body,toggle=toggle)
     def tick():
@@ -192,7 +188,7 @@ def current_problem(*, data, config, word, why, now):
         return '等待当前诊断记录'
     if data.get('review_record_error'):
         return '审核记录保存失败，已暂停新 API'
-    if config.get('translate_api') and not config.get('api_key'):
+    if config.get('translate_api') and config.get('endpoint') != FREE_ENDPOINT and not config.get('api_key'):
         return '未配置密钥（翻译接口）'
     value=data.get('ui_status')
     return value if isinstance(value,str) and value else why
@@ -207,7 +203,7 @@ def build_sending(parent,app):
 
 def build_api_settings(parent, app):
     from gui import pages as p
-    from gui.secret_entry import bind_secret_entry, SOURCE_LABELS
+    from gui.secret_entry import bind_secret_entry
     th = app.th
     heading(parent,th,'翻译接口')
     parent=section(parent,th,'接口配置')
@@ -216,9 +212,7 @@ def build_api_settings(parent, app):
     if draft is None:
         draft=app._api_draft=dict(provider=config.get('provider','deepseek'), model=config['model'],
             endpoint=config['endpoint'],key='',dirty=False)
-    from app.config.providers import DEEPSEEK, PROVIDERS
-    provider = th.tk.StringVar(value=PROVIDERS[draft['provider']]
-        if draft['endpoint'] == DEEPSEEK['endpoint'] else PROVIDERS['custom'])
+    provider = th.tk.StringVar(value=provider_label(draft))
     from gui.api_help import build_help, configuration_summary
     help_state=text(parent,th,configuration_summary(config),small=True,muted=True,justify='left')
     help_state.pack(fill='x',pady=(0,12))
@@ -238,8 +232,7 @@ def build_api_settings(parent, app):
     provider_box.pack(fill='both',expand=True)
     model_field=field_row('模型','可选择预设或填写服务商支持的完整模型名称。')
     model=th.tk.StringVar(value=draft['model'])
-    options=tuple(dict.fromkeys((*MODELS,config['model'])))
-    box=th.combobox(model_field,textvariable=model,values=options,state='normal',font=th.font)
+    box=th.combobox(model_field,textvariable=model,state='normal',font=th.font)
     box.pack(fill='both',expand=True)
     key_field=field_row('API Key','留空不修改已保存的密钥；保存不联网。')
     key=th.tk.StringVar(value=draft['key'])
@@ -267,12 +260,10 @@ def build_api_settings(parent, app):
     endpoint_border,endpoint_entry=th.entry(advanced,endpoint)
     endpoint_border.pack(fill='x')
     show_advanced()
-    def select_provider(_event=None):
-        if provider.get() == PROVIDERS['deepseek']:
-            endpoint.set(DEEPSEEK['endpoint'])
-            model.set(DEEPSEEK['model'])
-        show_advanced()
-    provider_box.bind('<<ComboboxSelected>>',select_provider)
+    from gui.api_help import bind_presets
+    select_provider, refresh_preset = bind_presets(provider_box, provider, box, model, entry, key,
+                                                  endpoint_entry, endpoint, hint)
+    provider_box.bind('<<ComboboxSelected>>',lambda _event:show_advanced(),add='+')
     def save():
         from gui.api_save import persist_api_draft
         value = key.get().strip()
@@ -286,7 +277,7 @@ def build_api_settings(parent, app):
         draft['dirty']=False
         dirty.configure(text='已保存',fg=C['ok'])
         latest = p._load_config(app.root_dir)
-        hint.configure(text=SOURCE_LABELS[latest.key_source])
+        refresh_preset()
         help_state.configure(text=configuration_summary(latest))
         if latest.key_source == 'environment':
             app.watch_application_fields({k:v for k,v in patch.items() if k!='provider'}, prefix='运行密钥仍由环境变量优先提供；接口')
@@ -305,10 +296,11 @@ def build_api_settings(parent, app):
         app._application_generation+=1
         dirty.configure(text='未保存',fg=C['warn'])
         app.set_status('未保存',C['warn'],page='api')
+        invalidate_test()
     for variable in (provider,model,key,endpoint):variable.trace_add('write',changed)
     from gui.game_settings import connection_button
-    connection_button(actions,app,lambda:dict(p._load_config(app.root_dir),endpoint=endpoint.get().strip(),
-        model=model.get().strip(),api_key=key.get().strip() or p._load_config(app.root_dir)['api_key']),status_parent=savebar)
+    invalidate_test = connection_button(actions,app,lambda:draft_config(p._load_config(app.root_dir), endpoint.get(),
+        model.get(), key.get()),status_parent=savebar)
     feedback=text(savebar,th,'',small=True,muted=True,wraplength=700,justify='left');feedback.pack(anchor='w',fill='x',pady=(6,0))
     feedback.bind('<Configure>',lambda event:feedback.configure(wraplength=max(180,event.width-12)))
     app._page_feedback=feedback
@@ -321,12 +313,12 @@ def build_api_settings(parent, app):
                          endpoint=latest['endpoint'],key='')
         syncing[0]=True
         try:
-            provider.set(PROVIDERS[draft['provider']] if draft['endpoint']==DEEPSEEK['endpoint'] else PROVIDERS['custom'])
+            provider.set(provider_label(draft))
             model.set(draft['model']);endpoint.set(draft['endpoint']);key.set(draft['key'])
         finally:
             syncing[0]=False
         dirty.configure(text='未保存' if draft['dirty'] else '')
-        hint.configure(text=SOURCE_LABELS[latest.key_source])
+        refresh_preset()
         show_advanced()
         help_state.configure(text=configuration_summary(latest))
     app.api_controls['sync']=sync_api
@@ -361,7 +353,7 @@ def build_preferences(parent, app):
         app.startup_control=th.ttk.Checkbutton(holder,variable=var,command=start,style='GoldSwitch.TCheckbutton')
         app.startup_control.pack()
     else:text(holder,th,'当前系统不支持',small=True,muted=True).pack()
-    help_text(preferences,th,'默认关闭。开启后，登录 Windows 时轻量监听游戏，检测到游戏启动再运行助手。',
+    help_text(preferences,th,'默认关闭。开启后立即监听，登录 Windows 后继续监听；大厅阶段自动在后台运行助手，并提示“锁语已开启”，退出游戏后保存记录并退出助手。可右键托盘图标打开主面板。',
               small=True,muted=True,wraplength=820,justify='left').pack(anchor='w')
     row,holder=p._row(preferences,th,'关闭窗口时')
     labels={'exit':'退出助手','tray':'收起到托盘'}
@@ -427,536 +419,197 @@ def build_settings(parent, app):
 
 class Dictionary:
     def __init__(self, parent, app):
-        from gui import pages as p
         self.app, self.th, self.parent = app, app.th, parent
-        th = self.th
-        parent=module(parent,th,'词条与审核')
-        self.gpath = store.data_path(app.root_dir, 'glossary.json')
-        self.config_path = store.data_path(app.root_dir, 'config.json')
-        self.service = ReviewQueue(store.data_path(app.root_dir,'pending.json'),self.gpath)
-        self.state = getattr(app, '_dictionary_state', None) or dict(tab='formal', selected=None, drafts={}, snapshots={})
-        app._dictionary_state = self.state
-        self.rows, self.selected, self.blocked = [], None, False
-        self._snapshot_stamp = None
-        self._snapshot = None
         self.resources = app.game_resources
         self.resources.inspect()
-        self._resource_state = None
-        if self.state['tab'] not in {'formal', 'reference', 'review', 'processed'}:
-            self.state.update(tab='formal', selected=None)
-        head=heading(parent,th,'词库','修改常用译文，或停用当前选中的词条。')
-        self.subtitle=head.subtitle
-        self.resource_status = text(head,th,'',small=True,muted=True,wraplength=700)
-        self.resource_status.pack(fill='x',pady=(0,10))
-        self.resource_status.bind('<Configure>',lambda e:self.resource_status.configure(wraplength=max(180,e.width)))
-        self.subtitle = self.resource_status
-        tabbar=panel(parent,th);tabbar.pack(fill='x')
-        tabs=panel(tabbar,th);tabs.pack(side='left')
-        self.tabs={};self.tab_rails={}
-        for name,label in (('formal','个人词库'),('reference','内置参考'),('review','待审核'),('processed','已处理')):
-            wrap=panel(tabs,th);wrap.pack(side='left',padx=(0,14))
-            button=th.button(wrap,label,lambda n=name:self.pick(n),kind='disclosure');button.configure(font=th.font,pady=9,padx=8)
-            button.pack(fill='x');self.tabs[name]=button
-            rail=panel(wrap,th,bg=C['border'],height=2);rail.pack(fill='x');self.tab_rails[name]=rail
-        tools=panel(parent,th);tools.pack(fill='x',pady=(8,10))
-        self.add_button=th.button(tools,'＋ 添加词条',self.add,kind='primary')
-        self.add_button.pack(side='left',padx=(0,12))
-        self.import_button=th.link(tools,'导入',self.import_file);self.import_button.pack(side='left')
-        th.link(tools,'导出',self.export_file).pack(side='left',padx=(8,0))
-        builtin=panel(tools,th);builtin.pack(side='right')
-        text(builtin,th,'内置词表',small=True).pack(side='left',padx=(0,8))
-        self.builtins=p._switch(app,builtin,'builtins_enabled',p._load_config(app.root_dir))
-        # Share a toolbar only when its measured contents fit. Small windows
-        # keep a separate row, with every action still reachable.
-        def arrange_tools(event=None):
-            inline=parent.winfo_width()-40 >= tabs.winfo_reqwidth()+tools.winfo_reqwidth()+30
-            if getattr(tools,'_inline',None)==inline:return
-            tools._inline=inline
-            tools.pack_forget()
-            if inline:tools.pack(in_=tabbar,side='right',padx=(18,0))
-            else:tools.pack(in_=parent,after=tabbar,fill='x',pady=(8,10))
-        self.arrange_tools=arrange_tools
-        parent.bind('<Configure>',arrange_tools,add='+')
-        th.hairline(parent,pady=(0,16))
-        grid=panel(parent,th);grid.pack(fill='both',expand=True)
-        grid.columnconfigure(0,weight=11,uniform='dictionary');grid.columnconfigure(1,weight=9,uniform='dictionary')
-        left=panel(grid,th);left.grid(row=0,column=0,sticky='nsew',padx=(0,22))
-        self.editor_card=panel(grid,th);self.editor_card.grid(row=0,column=1,sticky='new')
-        left._hover_module=True
-        self.editor_card._hover_module=True
-        editor_head=panel(self.editor_card,th);editor_head.pack(fill='x')
-        self.editor_title=th.label(editor_head,'条目详情',font=th.display_font(11))
-        self.editor_title.pack(side='left',padx=19,pady=10)
-        self.editor_state=text(editor_head,th,'',small=True,muted=True);self.editor_state.pack(side='right',padx=19)
-        th.hairline(self.editor_card)
-        self.editor=panel(self.editor_card,th,padx=19,pady=6);self.editor.pack(fill='both',expand=True)
-        self.editor.bind('<Configure>',self.wrap_editor)
-        filters=panel(left,th);filters.pack(fill='x',pady=(0,12))
-        self.keyword=th.tk.StringVar()
-        search_border,search=th.entry(filters,self.keyword,width=20);search_border.pack(side='left',fill='x',expand=True)
-        search.bind('<KeyRelease>',self.refresh)
-        placeholder(search,self.keyword,th,'搜索原文或译文')
-        self.filter=th.tk.StringVar(value='使用中')
-        self.selector=th.combobox(filters,textvariable=self.filter,values=('使用中','已停用','已删除','全部'),state='readonly',width=8,font=th.font_small)
-        self.selector.pack(side='right',padx=(9,0),ipady=5,before=search_border);self.selector.bind('<<ComboboxSelected>>',self.refresh)
-        self.category_filters=panel(left,th);self.category_filters.pack(fill='x',pady=(0,10))
-        self.category=th.tk.StringVar(value=self.state.get('category','全部分类'))
-        self.origin=th.tk.StringVar(value=self.state.get('origin','全部来源'))
-        for var,values in ((self.category,('全部分类',*glossary_ops.CATEGORIES,'地图与目标','内置')),
-                           (self.origin,('全部来源','个人词条','内置词条','官方术语'))):
-            selector=th.combobox(self.category_filters,textvariable=var,values=values,state='readonly',width=12,font=th.font_small)
-            selector.pack(side='left',padx=(0,8));selector.bind('<<ComboboxSelected>>',self.refresh)
-        self.list=EntryCards(left,th,self.select)
-        foot=panel(left,th);foot.pack(fill='x',pady=(10,0))
-        self.count=text(foot,th,'',small=True,muted=True);self.count.pack(side='left')
-        self.clear_button=th.link(foot,'取消选择',self.clear_selection);self.clear_button.pack(side='right')
-        self.processed_tools=panel(left,th)
-        self.clear_processed_button=th.button(self.processed_tools,'清空已处理',lambda:self.delete_processed(all_records=True))
-        self.clear_processed_button.pack(anchor='w')
-        self.processed_records=[]
-        def fit(event=None):
-            self.list.set_height(app.canvas.winfo_height()-445)
-        self.list.frame.bind('<Destroy>',lambda event:app.canvas.unbind('<Configure>',fit_id) if event.widget is self.list.frame else None)
-        # Keep the specific binding id so page destruction does not remove chrome handlers.
-        fit_id=app.canvas.bind('<Configure>',fit,add='+')
+        self.resource_state = None
+        self.state = getattr(app, '_dictionary_state', None) or dict(selected=None)
+        app._dictionary_state = self.state
+        self.rows = []
+        self.selected = None
+
+        th = self.th
+        parent = module(parent, th, '词库')
+        head = heading(parent, th, '游戏术语', '')
+        self.resource_status = text(head, th, '', small=True, muted=True, wraplength=700)
+        self.resource_status.pack(fill='x', pady=(0, 10))
+        self.resource_status.bind('<Configure>',
+            lambda event: self.resource_status.configure(wraplength=max(180, event.width)))
+        actions = panel(parent, th)
+        actions.pack(fill='x')
+        th.button(actions, '＋ 新增术语', self.edit_term, kind='primary').pack(side='left')
+        fold(parent, app, '匹配预览', self.build_match_preview)
+        th.hairline(parent, pady=(0, 16))
+        grid = panel(parent, th)
+        grid.pack(fill='both', expand=True)
+        grid.columnconfigure(0, weight=11, uniform='dictionary')
+        grid.columnconfigure(1, weight=9, uniform='dictionary')
+        left = panel(grid, th)
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, 22))
+        details = panel(grid, th)
+        details.grid(row=0, column=1, sticky='new')
+        left._hover_module = details._hover_module = True
+        th.label(details, '条目详情', font=th.display_font(11)).pack(anchor='w', padx=19, pady=10)
+        th.hairline(details)
+        self.editor = panel(details, th, padx=19, pady=6)
+        self.editor.pack(fill='both', expand=True)
+
+        self.keyword = th.tk.StringVar()
+        border, search = th.entry(left, self.keyword, width=20)
+        border.pack(fill='x', pady=(0, 12))
+        search.bind('<KeyRelease>', self.refresh)
+        placeholder(search, self.keyword, th, '搜索原文、译文或别名')
+        self.list = EntryCards(left, th, self.select)
+        self.count = text(left, th, '', small=True, muted=True)
+        self.count.pack(anchor='w', pady=(10, 0))
+
+        def fit(_event=None):
+            self.list.set_height(app.canvas.winfo_height() - 445)
+
+        fit_id = app.canvas.bind('<Configure>', fit, add='+')
+        self.list.frame.bind('<Destroy>',
+            lambda event: app.canvas.unbind('<Configure>', fit_id) if event.widget is self.list.frame else None)
         fit()
-        app._refresh_dictionary=self.refresh
-        app._refresh_pending_count=self.refresh
-        self.refresh()
-        if self.state['selected'] and self.state['selected'][0]=='new':self.add(restore=True)
-        def poll():
-            self.refresh();app.after_page(1500,poll)
-        app.after_page(1500,poll)
-
-    def identity(self,row):
-        return (self.state['tab'], row['key'])
-
-    def remember(self):
-        if self.state['selected'] and self.state['selected'][0]=='new' and hasattr(self,'new_original') and self.new_original.winfo_exists():
-            self.state['new_draft'] = (self.new_original.get(), self.draft.get('1.0','end-1c'))
-        if self.selected and hasattr(self,'draft') and self.draft.winfo_exists():
-            self.state['drafts'][self.identity(self.selected)] = self.draft.get('1.0','end-1c')
-
-    def read(self,path):
-        if Path(path).exists():
-            raw=store.read_json(path,None)
-            if not isinstance(raw,dict):raise ValueError(f'{Path(path).name} 不是有效 JSON 对象')
-            if 'entries' in raw and not isinstance(raw['entries'],dict):raise ValueError(f'{Path(path).name} 条目结构异常')
-            if 'version' in raw and raw['version'] != store.SCHEMA_VERSION:
-                raise ValueError(f'{Path(path).name} 版本不支持：{raw["version"]}')
-            return raw
-        return {}
-
-    def file_stamps(self):
-        stamps = []
-        for path in (self.gpath, self.service.path, self.config_path):
-            try:
-                stat = Path(path).stat()
-                stamps.append((stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino))
-            except FileNotFoundError:
-                stamps.append(None)
-        return tuple(stamps)
-
-    def snapshot(self):
-        self.resources.inspect()
-        stamp = (self.file_stamps(), self.resources.revision)
-        if self._snapshot is None or stamp != self._snapshot_stamp:
-            entries = store.glossary_entries(self.read(self.gpath))
-            try:
-                queue = self.service.items(formal=entries)
-                for row in queue:
-                    entry = entries.get(row.get('normalized') or row.get('original', '').lower(), {})
-                    row['auto_collected'] = (entry.get('source') == 'api'
-                        and entry.get('zh') == row.get('translation'))
-            except (OSError, ValueError, TypeError, KeyError) as exc:
-                raise ValueError(f'pending.json 读取异常：{exc}') from exc
-            config = self.read(self.config_path)
-            formal = [dict(row, key=row['word'], original=row['word'],
-                quarantine_reason=entries.get(row['word'], {}).get('quarantine_reason', ''),
-                can_restore=not entries.get(row['word'], {}).get('quarantine_reason') and bool(
-                    entries.get(row['word'], {}).get('deleted') or entries.get(row['word'], {}).get('enabled') is False))
-                for row in glossary_ops.rows(self.gpath, entries=entries, config=config,
-                                             official_terms=self.resources.terms,
-                                             official_records=self.resources.records,
-                                             include_reference=True)]
-            if (self.file_stamps(), self.resources.revision) != stamp:
-                raise ValueError('数据正在更新，请重新读取')
-            self._snapshot = (formal, queue)
-            self._snapshot_stamp = stamp
-        return self._snapshot
+        app._refresh_dictionary = self.refresh
+        self.resources_changed()
 
     def resources_changed(self):
         state = (self.resources.revision, self.resources.message)
-        if state != self._resource_state:
-            self._resource_state = state
+        if state != self.resource_state:
+            self.resource_state = state
             self.refresh()
 
-    def refresh(self,*_):
-        self.remember()
-        self.paint_tabs()
-        try:
-            formal, queue = self.snapshot()
-            review=[r for r in queue if self.service.reviewable(r)]
-            self.processed_records=[r for r in queue if r.get('status') in {'accepted','edited','rejected'} and not r.get('hidden_at')]
-            self.clear_processed_button.configure(state='normal' if self.processed_records else 'disabled')
-            self.tabs['review'].configure(text=f"待审核 {len(review)}")
-            self.tabs['processed'].configure(text=f"已处理 {len(self.processed_records)}")
-            references = [row for row in formal if glossary_ops.is_reference(row)]
-            personal = [row for row in formal if not glossary_ops.is_reference(row)]
-            self.tabs['formal'].configure(text=f"个人词库 {len(personal)}")
-            self.tabs['reference'].configure(text=f"内置参考 {len(references)}")
-            tab=self.state['tab']
-            if tab=='formal':
-                self.state.update(category=self.category.get(),origin=self.origin.get())
-                rows=[row for row in personal if self.filter.get()=='全部' or row['status']==self.filter.get()
-                      or self.filter.get()=='使用中' and row['status']=='术语参考']
-                rows=[row for row in rows if self.category.get()=='全部分类' or row['cat']==self.category.get()
-                      or self.category.get()=='聊天口语' and row['source']=='builtin' and row['cat']=='内置']
-                sources={'个人词条': {'user','user_corrected','import','api','builtin'},'内置词条': {'builtin'},'官方术语': {'official'}}
-                rows=[row for row in rows if self.origin.get()=='全部来源' or row['source'] in sources.get(self.origin.get(),set())]
-            else:
-                rows=references if tab=='reference' else review if tab=='review' else self.processed_records
-            kw=self.keyword.get().strip().lower()
-            self.rows=[r for r in rows if not kw or kw in ' '.join(str(r.get(k,'')) for k in
-                      ('original','translation','official_name','aliases')).lower()]
-            self.blocked=False
-        except (OSError,ValueError,TypeError,KeyError) as exc:
-            self.blocked=True
-            self.clear_processed_button.configure(state='disabled')
-            self.message(f'数据读取异常：{exc}；停止写入。修复后点击重新读取。',error=True,reload=True)
-            return
-        selected=self.state['selected']
-        for row in self.rows:row['source_label']=SOURCE_NAMES.get(row.get('source'),row.get('source','未知'))
-        selected_key=selected[1] if selected and selected[0]==self.state['tab'] else None
-        self.list.set_rows(self.rows,selected_key,self.state['tab'])
-        self.clear_button.configure(state='normal' if selected_key else 'disabled')
+    def refresh(self, _event=None):
+        from app.translation.custom_terms import read_custom_terms
+        from app.translation.terms import glossary_reference_groups
+
+        self.custom = read_custom_terms(self.app.root_dir)
+        rows = list(glossary_reference_groups(self.resources.records, custom=self.custom))
+        self.term_rows = {row['key']: row for row in rows}
+        self.resource_status.configure(text='自定义术语会用于 AI 翻译提示。' + self.resources.message)
+        keyword = self.keyword.get().strip().casefold()
+        self.rows = [row for row in rows if not keyword or keyword in ' '.join(
+            str(row.get(key, '')) for key in ('original', 'translation', 'aliases')).casefold()]
+        for row in self.rows:
+            row['source_label'] = SOURCE_NAMES[row['source']]
+        key = self.state['selected']
+        self.list.set_rows(self.rows, key, 'reference')
         self.count.configure(text=f'显示 {len(self.rows)} / 共 {len(rows)} 条')
-        found=next((i for i,r in enumerate(self.rows) if self.identity(r)==selected),None)
-        if found is not None:
-            # Unrelated refresh must not recreate the editor or drop cursor/draft.
-            row=self.rows[found]
-            if not self.selected or self.identity(self.selected)!=selected:
-                self.show(row)
-            elif any(row.get(k)!=self.selected.get(k) for k in ('status','can_restore')):
-                self.remember();self.show(row)
-        elif selected and selected[0]=='new':
-            return
-        else:
-            self.state['selected']=None;self.show(None)
+        self.select(key)
 
-    def select(self,key):
-        row=next((r for r in self.rows if r['key']==key),None)
+    def select(self, key):
+        row = next((row for row in self.rows if row['key'] == key), None)
+        self.state['selected'] = row['key'] if row else None
+        if row == self.selected and self.editor.winfo_children():
+            return
+        self.selected = row
+        for child in self.editor.winfo_children():
+            child.destroy()
+        th = self.th
         if row is None:
-            if self.state['selected'] and self.state['selected'][0]=='new':return
-            self.remember();self.state['selected']=None;self.show(None);return
-        if self.selected and self.identity(row)==self.identity(self.selected):return
-        self.remember();self.state['selected']=self.identity(row);self.show(row)
-        self.clear_button.configure(state='normal')
-
-    def clear_selection(self):
-        self.list.choose(None)
-        self.clear_button.configure(state='disabled')
-
-    def wrap_editor(self,event=None):
-        width=max(140,self.editor.winfo_width()-40)
-        def visit(widget):
-            for child in widget.winfo_children():
-                if child.winfo_class()=='Label':child.configure(wraplength=width)
-                visit(child)
-        visit(self.editor)
-
-    def pick(self,tab):
-        self.remember();self.state['tab']=tab;self.state['selected']=None;self.selected=None
-        self.keyword.set('')
-        if tab=='formal':
-            self.selector.pack(side='right',padx=(9,0),ipady=5,before=self.selector.master.winfo_children()[0])
-            self.category_filters.pack(fill='x',pady=(0,10),before=self.list.frame)
-        else:
-            self.selector.pack_forget();self.category_filters.pack_forget()
-        self.paint_tabs()
-        self.refresh()
-
-    def paint_tabs(self):
-        tab=self.state['tab']
-        if tab=='formal' and not self.add_button.winfo_manager():
-            self.add_button.pack(side='left',padx=(0,12),before=self.import_button)
-        elif tab!='formal':self.add_button.pack_forget()
-        self.arrange_tools()
-        for name,btn in self.tabs.items():
-            btn.configure(fg=C['accent'] if name==tab else C['muted'])
-            self.tab_rails[name].configure(bg=C['accent'] if name==tab else btn.master.cget('bg'))
-        if tab=='processed':self.processed_tools.pack(fill='x',pady=(10,0))
-        else:self.processed_tools.pack_forget()
-        self.subtitle.configure(text={'review':'只列尚未处理的内容，在同一页核对、修改和保存。','processed':'可删除处理记录；已经加入词库的译文会保留。'}.get(tab,self.resources.message))
-
-    def show(self,row):
-        for child in self.editor.winfo_children():child.destroy()
-        self.selected=row
-        if not row:
-            self.editor_title.configure(text='条目详情');self.editor_state.configure(text='')
-            text(self.editor,self.th,'先从左侧选择一条\n操作根据条目状态显示',small=True,muted=True,justify='center').pack(pady=45)
+            text(self.editor, th, '从左侧选择词条', small=True, muted=True).pack(pady=45)
             return
-        th=self.th
-        tab=self.state['tab'];readonly=tab in {'processed','reference'}
-        self.editor_title.configure(text='核对这条译文' if tab=='review' else '查看记录' if readonly else '编辑词条')
-        self.editor_state.configure(text='只读' if readonly else STATUS_NAMES.get(row.get('status'),row.get('status','')))
-        text(self.editor,th,'原文',small=True,muted=True).pack(anchor='w')
-        original=panel(self.editor,th);original.pack(fill='x',pady=(7,4))
-        th.label(original,row.get('original') or row['key'],font=th.font,justify='left',wraplength=360).pack(fill='x',padx=12,pady=6)
-        source=SOURCE_NAMES.get(row.get('source'),row.get('source','未知'))
-        if row.get('source')=='official':source='本机官方术语'
-        text(self.editor,th,source+(' · 保存将记为人工词条' if tab=='review' else ''),small=True,muted=True).pack(anchor='w',pady=(0,4))
-        if tab=='review' and row.get('auto_collected'):
-            text(self.editor,th,'已自动收录；未经人工审核，可继续核对或修改。',small=True,muted=True,wraplength=340).pack(anchor='w')
-        if tab=='formal':
-            if row.get('status')=='术语参考':
-                text(self.editor,th,'普通词义可能有歧义，仅作术语参考；保存后才作为个人词条。',small=True,muted=True,wraplength=340).pack(anchor='w')
-            if row.get('official_name'):
-                text(self.editor,th,'官方名称：'+row['official_name'],small=True,muted=True).pack(anchor='w')
-            text(self.editor,th,'原始写法：'+' / '.join(row.get('aliases', [row['original']])),small=True,muted=True,wraplength=340).pack(anchor='w')
-            self.category_draft=th.tk.StringVar(value=self.state.setdefault('category_drafts',{}).get(self.identity(row),row.get('cat','自定义')))
-            category_box=th.combobox(self.editor,textvariable=self.category_draft,values=glossary_ops.CATEGORIES,state='readonly',width=15)
-            category_box.pack(anchor='w',pady=6)
-            self.category_draft.trace_add('write',lambda *_:self.state['category_drafts'].__setitem__(self.identity(row),self.category_draft.get()))
-        if row.get('api_translation') and row['api_translation']!=row.get('translation'):
-            text(self.editor,th,'API 初稿：'+row['api_translation'],small=True,muted=True,wraplength=340).pack(anchor='w',pady=(0,8))
-        if row.get('previous_translation'):
-            text(self.editor,th,'上次修订：'+row['previous_translation']+'（旧结果已暂停）',small=True,muted=True,wraplength=340).pack(anchor='w',pady=(0,8))
-        def show_evidence(body):
-            if row.get('request_ids'):
-                text(body,th,f"真实请求 {len(row['request_ids'])} 次 · {row.get('model','历史模型未知')}",small=True,muted=True).pack(anchor='w',pady=(0,8))
-            evidence=row.get('evidence_text') or ('人工词条' if row.get('source')=='user' else '历史证据缺失')
-            text(body,th,evidence,small=True,muted=True,justify='left',wraplength=340).pack(fill='x')
-            if isinstance(row.get('evidence'),dict):
-                text(body,th,json.dumps(row['evidence'],ensure_ascii=False,indent=2),small=True,muted=True,justify='left',wraplength=340).pack(fill='x',pady=(8,0))
-        text(self.editor,th,'中文译文'+('' if readonly else ' · 可直接修改'),small=True,muted=True).pack(anchor='w',pady=(0,6))
-        self.draft=th.tk.Text(self.editor,height=2 if tab=='review' else 3,width=20,font=th.font,wrap='word',bg=C['soft'],fg=C['fg'],relief='flat',bd=0,highlightthickness=1,highlightbackground=C['border'],highlightcolor=C['accent'],padx=10,pady=8)
-        self.draft.pack(fill='x',pady=(0,10))
-        identity=self.identity(row)
-        snapshot=self.state['snapshots'].setdefault(identity,dict(row))
-        self.draft.insert('1.0',self.state['drafts'].get(identity,row.get('translation','')))
-        self.selected=dict(snapshot if self.state['tab']=='review' else row)
-        tab=self.state['tab']
-        self.actions=frame(self.editor,th);self.actions.pack(fill='x')
-        if readonly:
-            self.draft.configure(state='disabled')
-            th.label(self.actions,'译文只读',font=th.font_small).pack(anchor='w')
-            if tab=='processed':
-                th.button(self.actions,'删除记录',self.delete_processed).pack(fill='x',pady=(8,0))
-                th.button(self.actions,'重新审核此条',self.reopen).pack(fill='x',pady=(8,0))
-                th.button(self.actions,'查看待审核',lambda:self.pick('review')).pack(anchor='w',pady=(8,0))
-        elif tab=='review':
-            primary=th.button(self.actions,'确认并加入词库',lambda:self.decide('accept'),kind='primary')
-            ignore=bordered_button(self.actions,th,'忽略这条',lambda:self.decide('reject'))
-            ignore.master.pack_forget()
-            next_button=th.link(self.actions,'下一条',self.next)
-            self.actions.columnconfigure(0,weight=1)
-            def arrange(event=None):
-                narrow=self.actions.winfo_width()<360
-                primary.grid(row=0,column=0,columnspan=3 if narrow else 1,sticky='w')
-                ignore.master.grid(row=1 if narrow else 0,column=0 if narrow else 1,
-                                   columnspan=2 if narrow else 1,sticky='ew',padx=(0,0) if narrow else (8,0),pady=(8,0) if narrow else 0)
-                next_button.grid(row=1 if narrow else 0,column=2,padx=(8,0),pady=(8,0) if narrow else 0)
-            self.actions.bind('<Configure>',arrange)
-            arrange()
-        else:
-            th.button(self.actions,'保存修改',self.save_formal,kind='primary').pack(anchor='w')
-            if row.get('status')=='使用中':bordered_button(self.actions,th,'停用这条',self.disable,anchor='w',pady=8)
-            elif row.get('status') in {'已停用','已删除'} and row.get('can_restore'):bordered_button(self.actions,th,'重新启用',self.restore,anchor='w',pady=8)
-            elif row.get('source')=='builtin':th.label(self.actions,'内置词表当前关闭；开启总开关后使用。',font=th.font_small,wraplength=380).pack(anchor='w',pady=8)
-            if row.get('quarantine_reason'):
-                th.label(self.actions,'历史译文需要核对；请在待审核确认，或编辑译文后保存。',font=th.font_small,wraplength=380).pack(anchor='w',pady=8)
-                th.link(self.actions,'查看待审核',lambda:self.pick('review')).pack(anchor='w')
-        if tab=='review' and (row.get('token')!=snapshot.get('token') or row.get('formal_token')!=snapshot.get('formal_token')):
-            self.message('内容更新：草稿保留；请重新读取最新内容后核对并确认。',error=True,reload=True)
+        text(self.editor, th, '英文名', small=True, muted=True).pack(anchor='w')
+        th.label(self.editor, row['original'], font=th.font, justify='left', wraplength=360).pack(
+            fill='x', padx=12, pady=6)
+        text(self.editor, th, row['source_label'], small=True, muted=True).pack(anchor='w', pady=(0, 4))
+        if row.get('aliases'):
+            text(self.editor, th, '别名 · ' + ' / '.join(row['aliases']), small=True,
+                 muted=True, wraplength=340).pack(anchor='w')
+        label = '术语参考' if row['source'] == 'community' else '中文译文'
+        text(self.editor, th, label, small=True, muted=True).pack(anchor='w', pady=(0, 6))
+        self.draft = th.tk.Text(self.editor, height=3, width=20, font=th.font, wrap='word',
+                                bg=C['soft'], fg=C['fg'], relief='flat', padx=10, pady=8)
+        self.draft.insert('1.0', row['translation'])
+        self.draft.configure(state='disabled')
+        self.draft.pack(fill='x', pady=(0, 10))
+        th.link(self.editor, '编辑术语', lambda: self.edit_term(row)).pack(anchor='w')
 
-        evidence_button,_,_=fold(self.editor,self.app,'查看识别与请求记录',show_evidence)
-        evidence_button.configure(pady=0)
-        evidence_button.pack_configure(pady=(4,0))
+    def edit_term(self, row=None):
+        import re
+        from app.translation.custom_terms import save_custom_term
 
-    def message(self,text,*,error=False,reload=False,processed=False):
-        if hasattr(self,'notice') and self.notice.winfo_exists():self.notice.destroy()
-        self.notice=frame(self.editor,self.th);self.notice.pack(fill='x',pady=8)
-        self.th.label(self.notice,text,fg=C['err'] if error else C['ok'],font=self.th.font_small,wraplength=380,justify='left').pack(anchor='w')
-        if reload:self.th.button(self.notice,'重新读取，保留草稿',self.reload).pack(anchor='w',pady=4)
-        if processed:self.th.button(self.notice,'查看待审核',lambda:self.pick('review')).pack(anchor='w',pady=4)
-        self.app.set_status(text,C['err'] if error else C['ok'])
-        if error and (reload or processed):self.disable_writes()
+        th = self.th
+        root = self.app.root
+        dialog = th.tk.Toplevel(root)
+        dialog.title('编辑游戏术语' if row else '新增游戏术语')
+        dialog.transient(root)
+        body = panel(dialog, th, padx=18, pady=14)
+        body.pack(fill='both', expand=True)
+        current = self.custom.get(row['key'], {}) if row else {}
+        english = th.tk.StringVar(value=row['original'] if row else '')
+        chinese = th.tk.StringVar(value=row['translation'] if row and row['source'] != 'community' else '')
+        aliases = th.tk.StringVar(value='，'.join(current.get('aliases', ())))
+        fields = []
+        for label, value in (('英文名', english), ('中文名', chinese), ('别名（可选，用逗号分隔）', aliases)):
+            text(body, th, label, small=True).pack(anchor='w', pady=(0, 4))
+            border, entry = th.entry(body, value, width=34)
+            border.pack(fill='x', pady=(0, 10))
+            fields.append(entry)
+        note = text(body, th, '', small=True, wraplength=370)
+        note.pack(fill='x')
 
-    def disable_writes(self):
-        def disable(widget):
-            for child in widget.winfo_children():
-                if child.winfo_class()=='Button' and child.cget('text')!='下一条':child.configure(state='disabled')
-                disable(child)
-        if hasattr(self,'actions') and self.actions.winfo_exists():disable(self.actions)
-
-    def reload(self):
-        self.remember()
-        identity=self.identity(self.selected) if self.selected else None
-        self._snapshot = None  # An explicit reread also revalidates unchanged files.
-        self.refresh()
-        if self.blocked:return
-        row=next((r for r in self.rows if self.identity(r)==identity),None)
-        if row:
-            self.state['snapshots'][identity]=dict(row);self.show(row)
-            self.message('最新内容：'+row.get('translation','')+'；草稿已保留，请核对后再次确认。')
-
-    def next(self):
-        self.remember();self.refresh()
-        if self.rows:
-            i=next((i for i,r in enumerate(self.rows) if self.selected and r['key']==self.selected['key']),-1)
-            self.list.reveal(self.rows[(i+1)%len(self.rows)]['key']).invoke()
-
-    def delete_processed(self, all_records=False):
-        if self.blocked or self.state['tab'] != 'processed':
-            return
-        rows = list(self.processed_records) if all_records else ([self.selected] if self.selected else [])
-        if not rows:
-            return
-        from tkinter import messagebox
-        title = '清空已处理' if all_records else '删除记录'
-        if not messagebox.askyesno(title, f'从已处理列表删除这 {len(rows)} 条记录？\n已经加入词库的译文会保留，待审核不受影响。', parent=self.app.root):
-            return
-        result = self.service.hide_processed({row['key']: row['token'] for row in rows})
-        if result.saved:
-            for row in rows:
-                identity = ('processed', row['key'])
-                self.state['drafts'].pop(identity, None)
-                self.state['snapshots'].pop(identity, None)
-            self.state['selected'] = None
-            self.selected = None
-            self.refresh()
-            self.app.set_status(f'已删除 {len(rows)} 条处理记录，正式词库保留', C['ok'])
-            return
-        if result.reason == 'review_conflict':
-            self.message('记录已经更新，本次没有删除；重新读取后确认。', error=True, reload=True)
-        elif result.reason == 'review_storage':
-            self.blocked = True
-            self.clear_processed_button.configure(state='disabled')
-            self.message('处理记录读取异常，未删除；重新读取后再试。', error=True, reload=True)
-        else:
-            self.message('删除记录保存失败，记录保留，可以重试。', error=True)
-
-    def reopen(self):
-        if self.blocked or not self.selected or self.state['tab'] != 'processed':return
-        row = self.selected
-        result = self.service.reopen(row['key'], token=row['token'], formal_token=row['formal_token'])
-        if result.saved:
-            self.state['selected'] = None
-            self.pick('review')
-            self.list.choose(row['key'])
-            self.app.set_status('旧审核结果已暂停；核对后重新确认、修改或忽略',C['ok'])
-            return
-        reasons = {'review_conflict':'词条已有后续修改，未自动暂停或覆盖；请重新读取并核对。',
-                   'evidence_missing':'历史来源或显示证据不足，不能重新审核；可在正式词库手动核对修改。',
-                   'reopen_queue_write_failed':'旧正式结果已暂停，但队列未保存；请重试重新审核此条。',
-                   'formal_write_failed':'旧结果暂停未保存，未重新进入审核；请重试。'}
-        self.message(reasons.get(result.reason,'重新审核未完成；请重新读取后重试。'),error=True,
-                     reload=result.reason=='review_conflict')
-
-    def decide(self,action):
-        if self.blocked or not self.selected or self.state['tab']!='review':return
-        self.remember();row=self.selected;value=self.draft.get('1.0','end-1c').strip()
-        actual='edit' if action=='accept' and value!=row['translation'] else action
-        result=self.service.decide(row['key'],actual,token=row['token'],formal_token=row['formal_token'],translation=value)
-        if result.saved:
-            identity=self.identity(row);self.state['drafts'].pop(identity,None);self.state['snapshots'].pop(identity,None)
-            self.state['selected']=None;self.selected=None;self.refresh()
-            self.app.set_status('已忽略，处理记录保留' if action=='reject' else '已写入正式词库，审核状态已保存',C['ok']);return
-        if result.reason=='review_conflict':
+        def save(_event=None):
+            name = english.get().strip().casefold()
+            key = row['key'] if row else None
+            if any(item['key'] != key and name in (item['key'], item['original'].casefold())
+                   for item in self.term_rows.values()):
+                note.configure(text='同名术语已存在，请选择该条编辑。', fg=C['err'])
+                return
             try:
-                latest=next((r for r in self.service.items() if r['key']==row['key']),None)
-            except (OSError,ValueError,TypeError) as exc:
-                self.blocked=True;self.message(f'数据读取异常：{exc}；停止写入',error=True,reload=True);return
-            processed=latest is None or latest.get('status')!='pending'
-            self.message('条目已处理，无需重复审核。草稿保留。' if processed else '内容或正式词库更新，草稿保留；重新读取后请确认。',
-                         error=True,reload=not processed,processed=processed)
-            return
-        reasons={'formal_write_failed':'正式词库保存失败；草稿与待审核状态保留，可以重试。',
-                 'queue_write_failed_retry_same_decision':'正式词库已保存，队列状态保存失败；请用相同草稿重试同一决定。',
-                 'review_storage':'审核数据读取或保存异常；停止写入，重新读取后再处理。','empty':'译文不能为空，请修改后重试。'}
-        if result.reason=='review_storage':self.blocked=True
-        self.message(reasons.get(result.reason,result.reason),error=True,reload=result.reason=='review_storage')
+                names = [alias.strip() for alias in re.split(r'[,，、]', aliases.get()) if alias.strip()]
+                key = save_custom_term(self.app.root_dir, key, english.get(), chinese.get(), names)
+            except (OSError, ValueError, TimeoutError) as exc:
+                note.configure(text=str(exc), fg=C['err'])
+                return
+            self.keyword.set('')
+            self.state['selected'] = key
+            self.refresh()
+            self.list.reveal(key)
+            dialog.destroy()
+            self.app.set_status('游戏术语已保存，将用于后续 AI 翻译请求', C['ok'])
 
-    def add(self,restore=False):
-        self.pick('formal')
-        for c in self.editor.winfo_children():c.destroy()
-        self.editor_title.configure(text='添加正式词条');self.editor_state.configure(text='新词条')
-        self.new_original=self.th.tk.Entry(self.editor,font=self.th.font);self.new_original.pack(fill='x',pady=8)
-        self.draft=self.th.tk.Text(self.editor,height=5,width=20,font=self.th.font);self.draft.pack(fill='x',pady=8)
-        self.category_draft=self.th.tk.StringVar(value=self.state.get('new_category','自定义'))
-        self.th.combobox(self.editor,textvariable=self.category_draft,values=glossary_ops.CATEGORIES,state='readonly',width=15).pack(anchor='w',pady=6)
-        self.category_draft.trace_add('write',lambda *_:self.state.__setitem__('new_category',self.category_draft.get()))
-        self.th.label(self.editor,'新增正式词条：原文 / 译文',font=self.th.font_small).pack(anchor='w')
-        self.state['selected']=('new','')
-        if restore and self.state.get('new_draft'):
-            original,translation=self.state['new_draft'];self.new_original.insert(0,original);self.draft.insert('1.0',translation)
-        self.th.button(self.editor,'保存新词条',lambda:self.save_formal(new=True),kind='primary').pack(fill='x')
-        self.new_original.focus_set()
+        actions = panel(body, th)
+        actions.pack(fill='x', pady=(6, 0))
+        th.button(actions, '保存术语', save, kind='primary').pack(side='left')
+        th.link(actions, '取消', dialog.destroy).pack(side='left', padx=8)
+        dialog.bind('<Return>', save)
+        dialog.bind('<Escape>', lambda _event: dialog.destroy())
+        dialog.grab_set()
+        fields[0].focus_set()
 
-    def save_formal(self,new=False):
-        if self.blocked:return
-        if not new and (not self.selected or self.state['tab']!='formal'):return
-        self.remember()
-        word=self.new_original.get() if new else self.selected['original']
-        ok,why=glossary_ops.upsert(self.gpath,word,self.draft.get('1.0','end-1c'),cat=self.category_draft.get(),source='user')
-        if not ok:self.message('保存失败：'+why+'；草稿保留，可重试。',error=True);return
-        if self.selected:
-            identity=self.identity(self.selected);self.state['drafts'].pop(identity,None);self.state['snapshots'].pop(identity,None)
-            self.state.get('category_drafts',{}).pop(identity,None)
-        self.selected=None;self.state['selected']=None;self.refresh();self.app.set_status('正式词条已保存',C['ok'])
+    def build_match_preview(self, parent):
+        from gui import pages as p
 
-    def disable(self):
-        if self.blocked or not self.selected:return
-        self.remember();row=self.selected
-        # Existing set_enabled creates a marker for builtins; save its effective
-        # translation through the official upsert interface first so it is retained.
-        if row.get('in_file')=='—':
-            ok,why=glossary_ops.upsert(self.gpath,row['original'],row['translation'],cat=row['cat'],source='builtin')
-            if not ok:self.message(why,error=True);return
-        ok=glossary_ops.set_enabled(self.gpath,row['original'],False)
-        if ok:self.refresh();self.app.set_status('词条已停用，译文与记录保留',C['ok'])
-        else:self.message('停用失败，可重试',error=True)
-
-    def restore(self):
-        if self.blocked or not self.selected or not self.selected.get('can_restore'):return
-        self.remember();ok,why=glossary_ops.restore(self.gpath,self.selected['original'])
-        if ok:
-            from gui import pages as p
-            globally_disabled=self.selected.get('source')=='builtin' and not p._load_config(self.app.root_dir).get('builtins_enabled')
-            self.refresh();self.app.set_status('条目已重新启用；内置词表仍关闭，开启后才使用' if globally_disabled else '词条已重新启用',C['ok'])
-        else:self.message('重新启用失败：'+why,error=True)
-
-    def import_file(self):
-        if self.blocked:return
-        from tkinter import filedialog
-        path=filedialog.askopenfilename(parent=self.app.root,title='导入词库',filetypes=[('词库 JSON / CSV','*.json *.csv')])
-        if not path:return
-        try:
-            with open(path,encoding='utf-8-sig',newline='') as f:
-                rows=list(csv.DictReader(f)) if path.lower().endswith('.csv') else json.load(f)
-            if not isinstance(rows,list):raise ValueError('导入文件必须是条目数组或 CSV')
-            result=glossary_ops.import_rows(self.gpath,rows)
-            if result.get('error'):raise OSError(result['error'])
-            self.refresh();self.app.set_status(f"导入完成：新增 {result['added']}，重复 {result['duplicate']}，无效 {result['invalid']}",C['ok'])
-        except (OSError,ValueError,TypeError) as exc:self.app.set_status(f'导入失败：{exc}',C['err'])
-
-    def export_file(self):
-        if self.blocked:return
-        from tkinter import filedialog
-        path=filedialog.asksaveasfilename(parent=self.app.root,title='导出使用中的词库',defaultextension='.json',filetypes=[('JSON','*.json'),('CSV','*.csv')])
-        if not path:return
-        try:
-            rows=[{key:row[key] for key in glossary_ops.EXPORT_COLUMNS}
-                  for row in glossary_ops.rows(self.gpath)
-                  if row['status']=='使用中' and not glossary_ops.is_reference(row)]
-            with open(path,'w',encoding='utf-8-sig' if path.lower().endswith('.csv') else 'utf-8',newline='') as f:
-                if path.lower().endswith('.csv'):
-                    writer=csv.DictWriter(f,fieldnames=glossary_ops.EXPORT_COLUMNS);writer.writeheader();writer.writerows(rows)
-                else:json.dump(rows,f,ensure_ascii=False,indent=2)
-            self.app.set_status(f'已导出 {len(rows)} 条：{path}',C['ok'])
-        except (OSError,ValueError,TypeError) as exc:self.app.set_status(f'导出失败：{exc}',C['err'])
-
+        th = self.th
+        settings = panel(parent, th)
+        settings.pack(fill='x', pady=(0, 8))
+        text(settings, th, '使用术语与离线短语', small=True).pack(side='left', padx=(0, 8))
+        self.builtins = p._switch(self.app, settings, 'builtins_enabled', p._load_config(self.app.root_dir))
+        query = th.tk.StringVar()
+        result = text(parent, th, '', small=True, muted=True, justify='left', wraplength=680)
+        actions = panel(parent, th)
+        actions.pack(fill='x')
+        border, entry = th.entry(actions, query, width=35)
+        border.pack(side='left', fill='x', expand=True)
+        def preview(_event=None):
+            from app.translation.custom_terms import read_custom_terms
+            from app.translation.terms import matching_terms
+            value = query.get().strip()
+            if not 1 <= len(value) <= 500:
+                result.configure(text='请输入 1–500 字查看本地匹配。')
+                return
+            if not p._load_config(self.app.root_dir)['builtins_enabled']:
+                result.configure(text='术语参考已关闭。开启后可查看匹配。')
+                return
+            pairs = matching_terms(value, official_records=self.resources.records,
+                                   custom=read_custom_terms(self.app.root_dir))
+            result.configure(text='\n'.join(f'{original} → {term}' for original, term in pairs)
+                             if pairs else '没有匹配的游戏术语。')
+        th.button(actions, '查看匹配', preview).pack(side='left', padx=(8,0))
+        entry.bind('<Return>', preview)
+        result.pack(fill='x', pady=(8,0))
+        result.bind('<Configure>', lambda e: result.configure(wraplength=max(180,e.width-8)))
 
 def build_dictionary(parent,app):
     app.dictionary=Dictionary(parent,app)

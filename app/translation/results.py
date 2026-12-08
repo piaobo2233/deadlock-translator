@@ -52,6 +52,7 @@ class TranslationResult:
     request_id: str = ""
     save_receipt: SaveReceipt | LearningReceipt | None = None
     network_participated: bool = False
+    trace: dict | None = None
 
     @property
     def successful(self):

@@ -92,7 +92,8 @@ class RequestParameterTests(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=inspect_prewrite) as opener:
             first = engine.translate_result("together")
             local = engine.translate_result("TOGETHER")
-        self.assertTrue(first.save_receipt.saved)
+        self.assertTrue(first.successful)
+        self.assertEqual(engine.journal.read("together")["state"], "validated")
         self.assertEqual(local.api_attempts, 0)
         opener.assert_called_once()
         self.assertEqual(Path(config_path).read_bytes(), before)

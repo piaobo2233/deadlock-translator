@@ -194,7 +194,19 @@ class Consensus:
                    for e in self.recent_pos)
 
     @_synchronized
-    def feed(self, text, width=0, box=None, *, captured_at=None, can_emit=None):
+    def follow_pending(self, positions):
+        """Carry votes only across visually continuous observations of this body."""
+        for group in tuple(self.groups):
+            if group['emitted'] or 'frame_at' not in group:
+                continue
+            box = positions.get(group['box'])
+            if box is None:
+                self._retire(group['id'])
+            else:
+                group['box'] = box
+
+    @_synchronized
+    def feed(self, text, width=0, box=None, *, captured_at=None, can_emit=None, frame_at=None):
         self.last_resumed = None
         key = normalize(text)
         if len(key) < 2:
@@ -225,7 +237,14 @@ class Consensus:
             self.groups.append(group)
             if box is not None:
                 print(f"[BUBBLE] id={group['id']} box={tuple((int(v) for v in box[:4]))}")
-        if box is not None:
+        if frame_at is not None:
+            # first_seen_at owns the deadline, frame_at identifies the actual capture.
+            if frame_at <= group.get('frame_at', -math.inf):
+                return None
+            group['frame_at'] = frame_at
+            if not group['emitted']:
+                group['box'] = box
+        elif box is not None:
             ob = group['box']
             if ob is None:
                 group['box'] = box

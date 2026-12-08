@@ -19,20 +19,69 @@ import gui.pages
 
 
 class WorkspaceTests(unittest.TestCase):
-    def test_fresh_personal_zero_and_separate_readonly_reference(self):
+    def test_dictionary_adds_and_edits_game_terms_without_a_phrase_tab(self):
+        from app.translation.custom_terms import read_custom_terms
+
+        d = self.dictionary()
+        self.assertIn('seven', {row['key'] for row in d.rows})
+        self.assertNotIn('afk', {row['key'] for row in d.rows})
+
+        def fields():
+            dialog = next(child for child in self.app.root.winfo_children()
+                          if child.winfo_class() == 'Toplevel')
+            def walk(widget):
+                for child in widget.winfo_children():
+                    yield child
+                    yield from walk(child)
+            entries = [widget for widget in walk(dialog) if widget.winfo_class() in {'Entry', 'TEntry'}]
+            return dialog, entries
+
+        self.button('＋ 新增术语').invoke()
+        dialog, entries = fields()
+        for entry, value in zip(entries, ('Glass Cannon', '玻璃火炮', '玻璃炮')):
+            entry.insert(0, value)
+        self.button('保存术语', dialog).invoke()
+        self.assertEqual(d.selected['key'], 'glass cannon')
+        self.assertEqual(d.selected['source'], 'custom')
+        self.button('编辑术语').invoke()
+        dialog, entries = fields()
+        entries[1].delete(0, 'end')
+        entries[1].insert(0, '玻璃大炮')
+        self.button('保存术语', dialog).invoke()
+        self.assertEqual(read_custom_terms(self.root)['glass cannon']['chinese'], '玻璃大炮')
+        d.keyword.set('玻璃炮')
+        d.refresh()
+        self.assertEqual([row['key'] for row in d.rows], ['glass cannon'])
+        self.assertFalse(Path(self.glossary).exists())
+
+    def test_local_match_preview_uses_custom_terms(self):
         config = store.read_json(self.config)
         config['builtins_enabled'] = True
         store.atomic_write_json(self.config, config)
-        d = self.dictionary('formal')
-        self.assertEqual(d.rows, [])
-        self.assertEqual(d.tabs['formal'].cget('text'), '个人词库 0')
-        d.pick('reference')
-        self.app.root.update()
-        self.assertGreater(len(d.rows), 100)
-        self.choose(d, d.rows[0]['key'])
-        self.app.root.update()
-        self.assertEqual(str(d.draft.cget('state')), 'disabled')
-        self.assertEqual(store.load_glossary_file(self.glossary), {})
+        from app.translation.custom_terms import save_custom_term
+        save_custom_term(self.root, 'seven', 'Seven', '柒', ['放电哥'])
+        self.dictionary()
+        with self.assertRaises(StopIteration):
+            self.button('短语与缩写')
+        opener = self.button('▸  匹配预览')
+        opener.invoke()
+        preview = self.button('查看匹配')
+        candidates = list(preview.master.winfo_children())
+        entry = None
+        while candidates:
+            widget = candidates.pop(0)
+            if widget.winfo_class() in {'TEntry', 'Entry'}:
+                entry = widget
+                break
+            candidates.extend(widget.winfo_children())
+        self.assertIsNotNone(entry)
+        entry.insert(0, '放电哥没大')
+        with patch('urllib.request.urlopen') as request:
+            preview.invoke()
+            request.assert_not_called()
+        labels = [w.cget('text') for w in preview.master.master.winfo_children()
+                  if w.winfo_class() in {'TLabel', 'Label'}]
+        self.assertTrue(any('放电哥 → Seven（柒）' in value for value in labels), labels)
 
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
@@ -63,8 +112,8 @@ class WorkspaceTests(unittest.TestCase):
             for name,status in (('first','pending'),('second','pending'),('done','accepted'),('ignored','rejected'),('changed','edited'),('archive','archived'))})
         store.save_glossary_file(self.glossary,{'first':store.glossary_entry('已有正式译文')})
 
-    def dictionary(self,tab='review'):
-        self.app.open_page('dictionary');d=self.app.dictionary;d.pick(tab);self.app.root.update();return d
+    def dictionary(self):
+        self.app.open_page('dictionary');self.app.root.update();return self.app.dictionary
 
     def choose(self,d,key):
         i=next(i for i,r in enumerate(d.rows) if r['key']==key)
@@ -91,7 +140,7 @@ class WorkspaceTests(unittest.TestCase):
         bundle = service.validate(store.read_json(service.cache_path(root)))
         return bundle, '游戏资料已准备。'
 
-    def test_dictionary_first_screen_does_not_wait_for_validation_and_keeps_draft(self):
+    def test_dictionary_first_screen_does_not_wait_for_validation_and_keeps_selection(self):
         from app.game_data import service
         from tests.test_game_resources import fake_game
         self.seed()
@@ -116,15 +165,11 @@ class WorkspaceTests(unittest.TestCase):
                 self.app.open_page('dictionary')
                 d = self.app.dictionary
                 self.assertTrue(entered.wait(2))
-                self.assertTrue(any(r['key'] == 'first' for r in d.rows))
-                self.assertFalse(any(r['key'] == 'rejuv' for r in d.rows))
-                self.assertFalse(any(r['key'] == 'fixture beacon' for r in d.rows))
+                self.assertNotIn('fixture beacon', {r['key'] for r in d.rows})
                 self.assertIn('校验中', d.resource_status.cget('text'))
-                d.pick('reference')
-                self.assertTrue(any(r['key'] == 'rejuv' for r in d.rows))
-                d.pick('formal')
-                self.choose(d, 'first'); self.draft(d, '补齐时保留草稿')
-                d.keyword.set('first'); d.filter.set('全部'); d.refresh()
+                self.assertTrue(any(r['key'] == 'rejuvenator' for r in d.rows))
+                self.choose(d, 'rejuvenator')
+                d.keyword.set('rejuv'); d.refresh()
                 editor = str(d.draft)
                 pulse = []
                 self.app.root.after(0, lambda: pulse.append(True))
@@ -133,21 +178,20 @@ class WorkspaceTests(unittest.TestCase):
                 for _ in range(3):
                     self.app.open_page('settings'); self.app.open_page('dictionary')
                 d = self.app.dictionary
-                self.choose(d, 'first'); d.keyword.set('first'); d.refresh()
+                self.assertEqual(d.selected['key'], 'rejuvenator')
                 editor = str(d.draft)
             finally:
                 release.set()
             self.wait_resources()
             self.assertEqual(validate.call_count, 1)
-        self.assertEqual(d.keyword.get(), 'first')
+        self.assertEqual(d.keyword.get(), 'rejuv')
         self.assertEqual(str(d.draft), editor)
-        self.assertEqual(d.draft.get('1.0','end-1c'), '补齐时保留草稿')
-        d.keyword.set(''); d.refresh()
-        self.assertFalse(any(r['key'] == 'fixture beacon' for r in d.rows))
-        d.pick('reference')
+        self.assertEqual(d.selected['key'], 'rejuvenator')
+        d.keyword.set('');d.refresh()
         self.assertTrue(any(r['key'] == 'fixture beacon' for r in d.rows))
         archive = self.root / 'installation/steamapps/common/Deadlock/game/citadel/pak01_000.vpk'
         archive.write_bytes(archive.read_bytes() + b'changed')
+        d.resources.inspect()
         d.refresh()
         self.assertFalse(any(r['key'] == 'fixture beacon' for r in d.rows))
         self.wait_resources()
@@ -196,34 +240,12 @@ class WorkspaceTests(unittest.TestCase):
         resources = self.app.game_resources
         resources.prepare(game)
         self.wait_resources()
-        self.assertIn('请重启', resources.message)
+        self.assertIn('重启助手后用于对局翻译', resources.message)
         self.assertEqual(service.catalogue('terms', self.root), {})
         self.app.open_page('dictionary')
-        self.assertEqual(resources.terms, {})
-        self.assertFalse(any(row['key'] == 'fixture beacon' for row in self.app.dictionary.rows))
+        self.assertTrue(any(row['english'] == 'Fixture Beacon' for row in resources.records))
         service._activated.cache_clear()
         self.assertTrue(service.catalogue('terms', self.root))
-
-    def test_dictionary_snapshot_reuses_reads_and_tracks_external_changes(self):
-        self.seed();d=self.dictionary('formal');self.choose(d,'first');self.draft(d,'快照草稿')
-        with patch.object(d.service,'_read',wraps=d.service._read) as queue_read, patch.object(store,'read_json',wraps=store.read_json) as reads:
-            d.refresh();d.keyword.set('first');d.refresh();d.pick('review');d.refresh()
-            queue_read.assert_not_called();reads.assert_not_called()
-        with patch.object(d.service,'_read',wraps=d.service._read) as queue_read:
-            d.reload();queue_read.assert_called_once()
-        d.pick('formal');self.choose(d,'first')
-        self.assertEqual(d.draft.get('1.0','end-1c'),'快照草稿')
-        entries=store.load_glossary_file(self.glossary);entries['external']=store.glossary_entry('外部修改')
-        store.save_glossary_file(self.glossary,entries)
-        with patch.object(d.service,'_read',wraps=d.service._read) as queue_read:
-            d.refresh();queue_read.assert_called_once()
-        self.assertTrue(any(row['key']=='external' for row in d.rows))
-        current=str(d.draft);d.refresh();self.assertEqual(str(d.draft),current)
-        self.assertEqual(d.draft.get('1.0','end-1c'),'快照草稿')
-        Path(self.glossary).write_text('{broken',encoding='utf-8');d.refresh();self.assertTrue(d.blocked)
-        Path(self.glossary).write_text(json.dumps(dict(version=2,entries=entries)),encoding='utf-8')
-        d.reload();self.assertFalse(d.blocked)
-        self.assertEqual(d.draft.get('1.0','end-1c'),'快照草稿')
 
     def test_seven_nav_and_independent_usage_and_unknown_error(self):
         self.assertEqual(list(self.app.nav_buttons),['home','send','dictionary','recognition','api','cost','settings'])
@@ -297,7 +319,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_model_and_key_patch_verified_persist_across_reopen(self):
         self.app.open_page('api');controls=self.app.api_controls
         self.assertEqual(str(controls['box'].cget('state')),'normal')
-        self.assertIn('legacy-model',controls['box'].cget('values'))
+        self.assertEqual(controls['model'].get(), 'legacy-model')
         controls['model'].set('deepseek-v4-pro');controls['key'].set('fixture-new-key')
         ConfigRepository(self.config).save({'width':640,'unknown':{'keep':2}})
         self.button('保存').invoke()
@@ -326,7 +348,14 @@ class WorkspaceTests(unittest.TestCase):
         controls['provider'].set('DeepSeek');controls['select_provider']()
         self.assertEqual(controls['endpoint'].get(),'https://api.deepseek.com/chat/completions')
         self.assertEqual(controls['model'].get(),'deepseek-flash')
-        controls['provider'].set('自定义兼容接口')
+        self.assertEqual(tuple(controls['box'].cget('values')), ('deepseek-flash', 'deepseek-v4-pro'))
+        controls['model'].set('deepseek-v4-pro')
+        controls['save']()
+        self.assertEqual(store.read_json(self.config)['model'], 'deepseek-v4-pro')
+        controls['provider'].set('阿里云百炼（北京）');controls['select_provider']()
+        self.assertEqual(tuple(controls['box'].cget('values')), ('qwen-plus', 'qwen-max'))
+        controls['provider'].set('自定义兼容接口');controls['select_provider']()
+        self.assertEqual(tuple(controls['box'].cget('values')), ())
         controls['endpoint'].set('https://custom.invalid/chat/completions')
         controls['model'].set('custom-translator')
         with patch('app.translation.client.ChatCompletionClient.request') as request:
@@ -336,13 +365,18 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((disk['provider'],disk['model']),('custom','custom-translator'))
         self.assertEqual(disk['endpoint'],'https://custom.invalid/chat/completions')
         self.assertEqual(disk['api_key'],'fixture-key')
+        self.assertEqual(ConfigRepository(self.config).load(environment={}).key_source, 'none')
+        controls['key'].set('fixture-custom-key')
+        controls['save']()
         with patch('app.config.providers.test_connection',return_value=(True,'连接成功')) as request:
             self.app.connection_controls['button'].invoke()
             end=time.monotonic()+2
-            while time.monotonic()<end and self.app.connection_controls['status'].cget('text')!='连接成功':
+            while (time.monotonic()<end and
+                   '连接成功' not in self.app.connection_controls['status'].cget('text')):
                 self.app.root.update();time.sleep(.01)
             request.assert_called_once()
-            self.assertIn('已保存配置测试：连接成功',self.app.connection_controls['status'].cget('text'))
+            self.assertEqual(request.call_args.args[0]['api_key'], 'fixture-custom-key')
+            self.assertIn('已保存密钥测试：连接成功',self.app.connection_controls['status'].cget('text'))
 
     def test_connection_result_is_stale_after_draft_change_without_navigation(self):
         import threading
@@ -409,15 +443,17 @@ class WorkspaceTests(unittest.TestCase):
         c['save']();self.assertEqual(store.read_json(self.config)['api_key'],'fixture-key')
         c['key'].set('********');c['save']();self.assertIn('保存失败',self.app.status.cget('text'))
         c['key'].set('fixture-new-key')
-        with patch.object(ConfigRepository,'save_key',return_value=False):c['save']()
+        with patch.object(ConfigRepository,'save_api_profile',return_value=False):c['save']()
         self.assertIn('保存失败',self.app.status.cget('text'));self.assertEqual(c['key'].get(),'fixture-new-key')
         self.assertEqual(store.read_json(self.config)['api_key'],'fixture-key')
 
-    def test_environment_source_remains_explicit_after_file_save(self):
+    def test_saving_explicit_key_replaces_environment_fallback(self):
         original=gui.pages._load_config
         with patch('gui.pages._load_config',side_effect=lambda root:ConfigRepository(self.config).load(environment={'DEEPSEEK_API_KEY':'fixture-environment-key'})):
-            self.app.open_page('api');c=self.app.api_controls;c['key'].set('fixture-new-key');c['save']()
-            self.assertIn('环境变量',self.app.status.cget('text'));self.assertIn('环境变量',c['hint'].cget('text'))
+            self.app.open_page('api');c=self.app.api_controls
+            c['provider'].set('DeepSeek');c['select_provider']()
+            c['key'].set('fixture-new-key');c['save']()
+            self.assertEqual(gui.pages._load_config(self.app.root_dir).key_source, 'config')
             self.assertEqual(store.read_json(self.config)['api_key'],'fixture-new-key')
 
     def test_save_and_runtime_apply_are_distinct(self):
@@ -427,160 +463,32 @@ class WorkspaceTests(unittest.TestCase):
                 self.app.api_controls['save']()
             self.assertIn(expected,self.app.status.cget('text'))
 
-    def test_only_pending_and_processed_readonly(self):
-        self.seed();d=self.dictionary()
-        self.assertEqual({r['key'] for r in d.rows},{'first','second'});self.assertEqual(d.tabs['review'].cget('text'),'待审核 2')
-        d.pick('processed');self.assertEqual(len(d.rows),3);self.choose(d,'done')
-        self.assertEqual(d.draft.cget('state'),'disabled')
-        self.assertFalse(any(w.winfo_class()=='Toplevel' for w in self.app.root.winfo_children()))
-        with patch.object(d.service,'decide') as decide:d.decide('accept');decide.assert_not_called()
+    def test_legacy_personal_file_is_preserved_and_excluded_from_dictionary(self):
+        glossary = Path(self.glossary)
+        store.save_glossary_file(glossary, {'legacy phrase': store.glossary_entry('旧词条')})
+        before = glossary.read_bytes()
+        d = self.dictionary()
+        d.keyword.set('legacy phrase')
+        d.refresh()
+        self.assertEqual(d.rows, [])
+        self.assertEqual(glossary.read_bytes(), before)
 
-    def test_edit_accept_writes_formal_and_reject_keeps_existing(self):
-        self.seed();d=self.dictionary();self.choose(d,'second');self.draft(d,'人工修订')
-        self.button('确认并加入词库').invoke()
-        self.assertEqual(store.load_collection(self.pending)['second']['status'],'edited')
-        self.assertEqual(store.load_glossary_file(self.glossary)['second']['zh'],'人工修订')
-        self.choose(d,'first');self.button('忽略这条').invoke()
-        self.assertEqual(store.load_collection(self.pending)['first']['status'],'rejected')
-        self.assertEqual(store.load_glossary_file(self.glossary)['first']['zh'],'已有正式译文')
-
-    def test_next_only_moves_selection_and_refresh_and_navigation_keep_draft(self):
-        self.seed();d=self.dictionary();self.choose(d,'first');self.draft(d,'保留草稿')
-        before=Path(self.pending).read_bytes();self.button('下一条').invoke();self.app.root.update()
-        self.assertEqual(d.selected['key'],'second');self.assertEqual(Path(self.pending).read_bytes(),before)
-        self.choose(d,'first');self.assertEqual(d.draft.get('1.0','end-1c'),'保留草稿')
-        d.refresh();self.app.root.update();self.assertEqual(d.draft.get('1.0','end-1c'),'保留草稿')
-        self.app.open_page('api');self.app.open_page('dictionary');self.app.root.update()
-        self.assertEqual(self.app.dictionary.draft.get('1.0','end-1c'),'保留草稿')
-
-    def test_conflict_reread_keeps_draft_and_requires_new_confirmation(self):
-        self.seed();d=self.dictionary();self.choose(d,'first');self.draft(d,'用户草稿')
-        rows=store.load_collection(self.pending);rows['first']['translation']='最新内容';store.save_collection(self.pending,rows)
-        self.button('确认并加入词库').invoke()
-        self.assertIn('更新',self.app.status.cget('text'))
-        self.assertEqual(d.draft.get('1.0','end-1c'),'用户草稿')
-        self.button('重新读取，保留草稿').invoke()
-        self.assertNotIn('first',[r['key'] for r in d.rows])  # Changed text no longer matches its drawing evidence.
-        self.assertEqual(store.load_collection(self.pending)['first']['status'],'pending')
-        self.assertFalse(store.load_glossary_file(self.glossary)['first']['zh']=='用户草稿')
-
-    def test_already_processed_feedback_returns_to_pending(self):
-        self.seed();d=self.dictionary();self.choose(d,'first')
-        row=d.selected;self.assertTrue(d.service.decide(row['key'],'reject',token=row['token'],formal_token=row['formal_token']).saved)
-        self.button('确认并加入词库').invoke();self.assertIn('已处理',self.app.status.cget('text'))
-        self.button('查看待审核').invoke();self.assertEqual([r['key'] for r in d.rows],['second'])
-
-    def test_formal_failure_preserves_pending_and_draft_then_retry(self):
-        self.seed();d=self.dictionary();self.choose(d,'second');self.draft(d,'保留草稿')
-        with patch('app.storage.store.update_glossary_file',return_value=False):self.button('确认并加入词库').invoke()
-        self.assertIn('正式词库保存失败',self.app.status.cget('text'));self.assertEqual(d.draft.get('1.0','end-1c'),'保留草稿')
-        self.assertEqual(store.load_collection(self.pending)['second']['status'],'pending')
-        self.button('确认并加入词库').invoke();self.assertEqual(store.load_collection(self.pending)['second']['status'],'edited')
-
-    def test_queue_failure_preserves_commit_and_retries_same_decision(self):
-        self.seed();d=self.dictionary();self.choose(d,'second');self.draft(d,'事务译文')
-        with patch('app.storage.store.save_collection',return_value=False):self.button('确认并加入词库').invoke()
-        self.assertIn('正式词库已保存',self.app.status.cget('text'))
-        self.assertEqual(store.load_glossary_file(self.glossary)['second']['zh'],'事务译文')
-        self.assertEqual(store.load_collection(self.pending)['second']['status'],'pending')
-        self.button('确认并加入词库').invoke();self.assertEqual(store.load_collection(self.pending)['second']['status'],'edited')
-
-    def test_corrupt_storage_blocks_write_and_reload_recovers(self):
-        self.seed();d=self.dictionary();self.choose(d,'second');self.draft(d,'数据异常草稿')
-        before=Path(self.pending).read_bytes();Path(self.pending).write_text('{broken')
-        d.refresh();self.assertTrue(d.blocked);self.assertIn('pending.json',self.app.status.cget('text'))
-        with patch.object(d.service,'decide') as decide:d.decide('accept');decide.assert_not_called()
-        self.assertEqual(d.draft.get('1.0','end-1c'),'数据异常草稿')
-        Path(self.pending).write_bytes(before);self.button('重新读取，保留草稿').invoke()
-        self.assertFalse(d.blocked);self.button('确认并加入词库').invoke()
-        self.assertEqual(store.load_glossary_file(self.glossary)['second']['zh'],'数据异常草稿')
-
-    def test_formal_add_modify_disable_restore_real_controls(self):
-        d=self.dictionary('formal');self.button('＋ 添加词条').invoke()
-        d.new_original.insert(0,'unique formal');self.draft(d,'正式译文');self.button('保存新词条').invoke()
-        self.choose(d,'unique formal');self.draft(d,'正式修改');self.button('保存修改').invoke()
-        self.choose(d,'unique formal');self.button('停用这条').invoke()
-        self.assertFalse(store.load_glossary_file(self.glossary)['unique formal']['enabled'])
-        d.filter.set('已停用');d.refresh();self.choose(d,'unique formal');self.button('重新启用').invoke()
-        saved=store.load_glossary_file(self.glossary)['unique formal'];self.assertTrue(saved['enabled']);self.assertEqual(saved['zh'],'正式修改')
-
-    def test_builtin_toggle_refreshes_immediately_preserves_manual_priority(self):
-        store.save_glossary_file(self.glossary,{'gg':store.glossary_entry('人工优先',source='user')})
-        d=self.dictionary('formal');self.assertEqual(len(d.rows),1)
-        d.builtins.set(True);gui.pages._save('builtins_enabled',True,self.app)
-        self.assertEqual(len(d.rows),1);self.assertEqual(d.tabs['formal'].cget('text'),'个人词库 1')
-        self.assertEqual(next(r for r in d.rows if r['key']=='gg')['translation'],'人工优先')
-        d.pick('reference');self.assertGreater(len(d.rows),100)
-        d.pick('formal')
-        d.builtins.set(False);gui.pages._save('builtins_enabled',False,self.app);self.assertEqual(len(d.rows),1)
-
-    def test_real_import_export_and_cancel_not_success(self):
-        d=self.dictionary('formal');source=self.root/'import.json';source.write_text(json.dumps([dict(word='unique imported',translation='导入译文')]))
-        with patch('tkinter.filedialog.askopenfilename',return_value=str(source)):self.button('导入').invoke()
-        self.assertIn('新增 1',self.app.status.cget('text'));self.assertEqual(store.load_glossary_file(self.glossary)['unique imported']['zh'],'导入译文')
-        output=self.root/'export.csv'
-        with patch('tkinter.filedialog.asksaveasfilename',return_value=str(output)):self.button('导出').invoke()
-        self.assertIn('unique imported',output.read_text(encoding='utf-8-sig'))
-        self.app.set_status('取消前状态')
-        with patch('tkinter.filedialog.askopenfilename',return_value=''):self.button('导入').invoke()
-        with patch('tkinter.filedialog.asksaveasfilename',return_value=''):self.button('导出').invoke()
-        self.assertEqual(self.app.status.cget('text'),'取消前状态')
-
-    def test_no_selected_target_has_no_write_buttons(self):
-        self.seed();d=self.dictionary()
-        for label in ('确认并加入词库','忽略这条','保存修改','停用这条','重新启用'):
-            with self.assertRaises(StopIteration):self.button(label)
-        with patch.object(d.service,'decide') as decide:d.decide('accept');decide.assert_not_called()
-
-    def test_clear_selection_removes_operations_and_filtered_target_keeps_draft(self):
-        self.seed();d=self.dictionary();self.choose(d,'first');self.draft(d,'过滤草稿')
-        self.button('取消选择').invoke()
-        self.assertIsNone(d.selected)
-        with self.assertRaises(StopIteration):self.button('确认并加入词库')
-        self.choose(d,'first');self.assertEqual(d.draft.get('1.0','end-1c'),'过滤草稿')
-        d.keyword.set('second');d.refresh();self.app.root.update();self.assertIsNone(d.selected)
-        self.choose(d,'second');self.assertEqual(d.selected['key'],'second')
-        self.assertEqual(d.draft.get('1.0','end-1c'),'译文second')
-
-    def test_formal_save_failure_preserves_draft_and_allows_real_retry(self):
-        self.seed();d=self.dictionary('formal');self.choose(d,'first');self.draft(d,'正式保存草稿')
-        with patch('app.translation.glossary_ops._update',return_value=False):self.button('保存修改').invoke()
-        self.assertIn('保存失败',self.app.status.cget('text'));self.assertEqual(d.draft.get('1.0','end-1c'),'正式保存草稿')
-        self.assertEqual(store.load_glossary_file(self.glossary)['first']['zh'],'已有正式译文')
-        self.button('保存修改').invoke();self.assertEqual(store.load_glossary_file(self.glossary)['first']['zh'],'正式保存草稿')
-
-    def test_manual_builtin_override_retains_translation_through_disable_and_restore(self):
-        ConfigRepository(self.config).save({'builtins_enabled':True})
-        store.save_glossary_file(self.glossary,{'afk':store.glossary_entry('自定义挂机说明',source='user')})
-        d=self.dictionary('formal');self.choose(d,'afk');value=d.selected['translation']
-        self.button('停用这条').invoke()
-        saved=store.load_glossary_file(self.glossary)['afk'];self.assertEqual(saved['zh'],value);self.assertFalse(saved['enabled'])
-        d.filter.set('已停用');d.refresh();self.choose(d,'afk');self.button('重新启用').invoke()
-        self.assertTrue(store.load_glossary_file(self.glossary)['afk']['enabled'])
-
-    def test_global_builtin_gate_does_not_offer_restore_for_already_enabled_entry(self):
-        from app.translation.builtins import DEFAULT_GLOSSARY
-        value=DEFAULT_GLOSSARY['afk']+'（个人修订）'
-        store.save_glossary_file(self.glossary,{'afk':store.glossary_entry(value,source='builtin',enabled=True)})
-        d=self.dictionary('formal');d.filter.set('已停用');d.refresh();self.choose(d,'afk')
-        with self.assertRaises(StopIteration):self.button('重新启用')
-        self.assertFalse(d.selected['can_restore'])
-        glossary_ops=__import__('app.translation.glossary_ops', fromlist=['*'])
-        glossary_ops.set_enabled(self.glossary,'afk',False)
-        self.app.open_page('api');self.app.open_page('dictionary');d=self.app.dictionary
-        d.filter.set('已停用');d.refresh();self.choose(d,'afk');self.button('重新启用').invoke()
-        self.assertTrue(store.load_glossary_file(self.glossary)['afk']['enabled'])
-        self.assertIn('内置词表仍关闭',self.app.status.cget('text'))
+        glossary.write_text('{broken', encoding='utf-8')
+        d.keyword.set('')
+        d.refresh()
+        self.assertIn('seven', {row['key'] for row in d.rows})
+        self.assertEqual(glossary.read_text(encoding='utf-8'), '{broken')
 
     def test_switch_failure_reverts_checkbox_and_model_save_failure_keeps_choice(self):
-        d=self.dictionary('formal')
+        d=self.dictionary()
+        self.button('▸  匹配预览').invoke()
         def walk(w):
             for c in w.winfo_children():yield c;yield from walk(c)
         switch=next(w for w in walk(self.app.workspace.frames['dictionary']) if 'Checkbutton' in w.winfo_class())
         with patch.object(ConfigRepository,'save',return_value=False):switch.invoke()
         self.assertFalse(d.builtins.get());self.assertIn('保存失败',self.app.status.cget('text'))
         self.app.open_page('api');controls=self.app.api_controls;controls['model'].set('deepseek-v4-pro')
-        with patch.object(ConfigRepository,'save',return_value=False):self.button('保存').invoke()
+        with patch.object(ConfigRepository,'save_api_profile',return_value=False):self.button('保存').invoke()
         self.assertEqual(controls['model'].get(),'deepseek-v4-pro');self.assertIn('保存失败',self.app.status.cget('text'))
         self.assertEqual(store.read_json(self.config)['model'],'legacy-model')
 
@@ -592,24 +500,8 @@ class WorkspaceTests(unittest.TestCase):
         self.app.open_page('home');self.app.open_page('settings')
         self.assertEqual(self.app.close_controls['variable'].get(),'收起到托盘')
 
-    def test_new_word_survives_unrelated_list_refresh_and_history_is_readonly(self):
-        d=self.dictionary('formal');self.button('＋ 添加词条').invoke();d.new_original.insert(0,'new draft');self.draft(d,'新增草稿')
-        d.refresh();self.app.root.update();self.assertEqual(d.new_original.get(),'new draft');self.assertEqual(d.draft.get('1.0','end-1c'),'新增草稿')
-        self.app.open_page('api');self.app.open_page('dictionary');d=self.app.dictionary
-        self.assertEqual(d.new_original.get(),'new draft');self.assertEqual(d.draft.get('1.0','end-1c'),'新增草稿')
-        self.button('保存新词条').invoke();self.assertEqual(store.load_glossary_file(self.glossary)['new draft']['zh'],'新增草稿')
-        store.save_memory_file(store.data_path(self.root,'translations.json'),{'historic':store.memory_entry('历史译文')})
-        from app.translation import memory_ops
-        self.assertEqual(memory_ops.rows(store.data_path(self.root,'translations.json'))[0]['translation'], '历史译文')
-        self.assertEqual(set(d.tabs), {'formal','reference','review','processed'})
-        d.tabs['formal'].invoke();self.app.root.update();self.button('＋ 添加词条').invoke()
-        self.assertEqual(d.state['tab'],'formal');self.assertTrue(all(r['key']!='historic' for r in d.rows))
-        d.new_original.insert(0,'history button formal');self.draft(d,'只写正式词库');self.button('保存新词条').invoke()
-        self.assertIn('history button formal',store.load_glossary_file(self.glossary))
-        self.assertNotIn('history button formal',store.load_memory_file(store.data_path(self.root,'translations.json')))
-
     def test_close_and_page_switch_cancel_callbacks_without_stopping_translator(self):
-        self.seed();d=self.dictionary();self.choose(d,'first');self.draft(d,'切页草稿')
+        d=self.dictionary();self.choose(d,'seven')
         self.app.open_page('home');self.assertTrue(self.app.page_callbacks._pending)
         pending=set(self.app.page_callbacks._pending)
         self.app.open_page('api');self.assertEqual(self.app.page_callbacks._pending,pending)
@@ -617,27 +509,67 @@ class WorkspaceTests(unittest.TestCase):
             self.app.root.destroy();close.assert_not_called()
         self.assertFalse(self.app.page_callbacks._pending);self.assertFalse(self.app.window_callbacks._pending)
 
-    def test_actions_visible_at_fullscreen_and_two_scalings(self):
-        self.seed();d=self.dictionary();self.choose(d,'first')
-        original_scaling=self.app.root.tk.call('tk','scaling')
-        self.addCleanup(self.app.root.tk.call,'tk','scaling',original_scaling)
-        for scale in (1.33,1.67):
-            self.app.root.tk.call('tk','scaling',scale);self.app.root.state('zoomed');self.app.root.update()
-            bottom=self.app.canvas.winfo_rooty()+self.app.canvas.winfo_height()
-            for text in ('确认并加入词库','忽略这条','下一条','导入','导出'):
-                w=self.button(text);self.assertTrue(w.winfo_ismapped());self.assertLessEqual(w.winfo_rooty()+w.winfo_height(),bottom,(text,scale,self.app.root.geometry(),w.winfo_rooty(),w.winfo_height(),bottom))
-                self.assertGreaterEqual(w.winfo_rootx(),self.app.canvas.winfo_rootx(),text)
-                self.assertLessEqual(w.winfo_rootx()+w.winfo_width(),
-                                    self.app.canvas.winfo_rootx()+self.app.canvas.winfo_width(),text)
-        d.tabs['formal'].invoke();self.app.root.update()
-        w=self.button('＋ 添加词条');self.assertTrue(w.winfo_ismapped());self.assertLessEqual(w.winfo_rooty()+w.winfo_height(),bottom)
+    def test_dictionary_add_visible_at_fullscreen_and_two_scalings(self):
+        d = self.dictionary()
+        original_scaling = self.app.root.tk.call('tk', 'scaling')
+        self.addCleanup(self.app.root.tk.call, 'tk', 'scaling', original_scaling)
+        for scale in (1.33, 1.67):
+            self.app.root.tk.call('tk', 'scaling', scale)
+            self.app.root.state('zoomed')
+            self.app.root.update()
+            bottom = self.app.canvas.winfo_rooty() + self.app.canvas.winfo_height()
+            for button in (self.button('＋ 新增术语'),):
+                self.assertTrue(button.winfo_ismapped())
+                self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), bottom)
+                self.assertLessEqual(button.winfo_rootx() + button.winfo_width(),
+                                     self.app.canvas.winfo_rootx() + self.app.canvas.winfo_width())
+
+    def test_feedback_primary_actions_export_safe_bundle_and_open_folder(self):
+        import zipfile
+        from gui import feedback
+        from app.runtime.diagnostics import record
+
+        self.assertTrue(record(self.root, 'translation', 'failed', code='api-test',
+                               provider='deepseek', http_status=401))
+        self.app.open_page('settings')
+        self.app.root.update()
+        controls = self.app.feedback_controls
+        self.assertIn('HTTP 401', controls['recent'].cget('text'))
+        self.assertEqual(controls['action'].cget('text'), '打开接口配置')
+        controls['action'].invoke()
+        self.assertEqual(self.app.current, 'api')
+        self.app.open_page('settings')
+        controls['mark'].invoke()
+        self.assertTrue(store.read_json(self.config)['diagnostic_mode'])
+        destination = self.root/'feedback-fixture'
+        with patch('gui.feedback.bundle_directory',return_value=destination), \
+                patch('os.startfile') as reveal, \
+                patch('urllib.request.urlopen') as request:
+            controls['export'].invoke()
+            reveal.assert_called_once_with(str(destination))
+            request.assert_not_called()
+        with zipfile.ZipFile(next(destination.glob('*.zip'))) as archive:
+            self.assertIn('状态.json', archive.namelist())
+            self.assertNotIn('自选文字.txt', archive.namelist())
+            self.assertTrue(json.loads(archive.read('状态.json'))['问题标记时间'])
 
     def test_display_only_font_slider_preserves_other_config(self):
         self.app.open_page('ingame');self.app.root.update()
         def walk(w):
             for child in w.winfo_children():yield child;yield from walk(child)
         scales=[w for w in walk(self.app.page) if w.winfo_class() in {'Scale','TScale'}]
-        self.assertEqual(len(scales),1);scales[0].set(20)
+        self.assertEqual(len(scales), 1)
+        preview = self.app.display_preview
+        scales[0].set(16)
+        self.app.root.update()
+        original = preview.bbox('reference')
+        translated = preview.bbox('translation')
+        self.assertEqual(preview.reference_font.cget('size'), -16)
+        scales[0].set(30)
+        self.app.root.update()
+        self.assertEqual(preview.bbox('reference'), original)
+        self.assertNotEqual(preview.bbox('translation'), translated)
+        scales[0].set(20)
         self.app.root.after(500,self.app.root.quit);self.app.root.mainloop()
         self.assertEqual(store.read_json(self.config)['font_size'],20)
         self.assertEqual(store.read_json(self.config)['unknown'],{'keep':1})
@@ -663,21 +595,21 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(controls['box'].winfo_class(),'TCombobox')
         self.assertEqual(controls['entry'].winfo_class(),'Entry')
 
-    def test_card_pool_scrolls_to_real_target_without_losing_draft(self):
-        entries={f'entry {i:03}':store.glossary_entry('卡片译文'+str(i),source='user') for i in range(100)}
-        store.save_glossary_file(self.glossary,entries)
-        d=self.dictionary('formal');self.app.root.geometry('1210x850+20+20');self.app.root.update()
-        self.assertLess(len(d.list.buttons),12)
-        self.assertEqual(d.list.count.cget('text'),'100 条')
-        button=d.list.reveal('entry 099');self.app.root.update()
-        self.assertGreaterEqual(button.winfo_rooty(),d.list.canvas.winfo_rooty())
-        self.assertLessEqual(button.winfo_rooty()+button.winfo_height(),d.list.canvas.winfo_rooty()+d.list.canvas.winfo_height())
-        button.invoke();self.assertEqual(d.selected['key'],'entry 099')
-        self.draft(d,'池末尾修订');editor=str(d.draft);d.refresh();self.app.root.update()
-        self.assertEqual(str(d.draft),editor);self.assertEqual(d.draft.get('1.0','end-1c'),'池末尾修订')
-        self.button('保存修改').invoke()
-        self.assertEqual(store.load_glossary_file(self.glossary)['entry 099']['zh'],'池末尾修订')
-        self.assertEqual(store.load_glossary_file(self.glossary)['entry 000']['zh'],'卡片译文0')
+    def test_card_pool_scrolls_to_last_game_term_and_keeps_selection(self):
+        d = self.dictionary()
+        self.app.root.geometry('1210x850+20+20');self.app.root.update()
+        self.assertLess(len(d.list.buttons), 12)
+        last = d.rows[-1]
+        button = d.list.reveal(last['key'])
+        self.app.root.update()
+        self.assertGreaterEqual(button.winfo_rooty(), d.list.canvas.winfo_rooty())
+        self.assertLessEqual(button.winfo_rooty() + button.winfo_height(),
+                             d.list.canvas.winfo_rooty() + d.list.canvas.winfo_height())
+        button.invoke()
+        editor = str(d.draft)
+        d.refresh()
+        self.assertEqual(d.selected['key'], last['key'])
+        self.assertEqual(str(d.draft), editor)
 
     def test_native_gold_slider_can_be_dragged_and_persisted(self):
         self.app.open_page('ingame');self.app.root.geometry('1210x850+20+20');self.app.root.update()

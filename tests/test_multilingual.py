@@ -34,8 +34,12 @@ class MultilingualTests(unittest.TestCase):
             engine.try_local_result.assert_called_once_with(text)
         for text in ('一起推进', '我们在 A 点', '玩 Deadlock', '集合'):
             engine, processor = source_tests.AdmissionTests().processor()
-            self.assertIsNone(processor.prepare(source_tests.candidate(text=text)))
-            engine.try_local_result.assert_not_called()
+            message = processor.prepare(source_tests.candidate(text=text))
+            self.assertEqual(message.text, text)
+            self.assertEqual(message.reason_code, 'source_unverified')
+            self.assertFalse(message.successful)
+            self.assertFalse(message.request_id)
+            engine.try_local_result.assert_called_once_with(text)
 
     def test_cjk_tsv_segmentation_preserves_latin_boundaries_digits_and_voicing(self):
         for first, second in (('一 緒 に 攻撃 し よう', '一緒に攻撃しよう'),
@@ -71,7 +75,7 @@ class MultilingualTests(unittest.TestCase):
                 repo = ConfigRepository(path)
                 before = repo.load(environment={})
                 self.assertEqual(before['auto_send'], (value or {}).get('auto_send', True))
-                self.assertEqual(before['receive_target'], 'zh-Hans')
+                self.assertEqual(before['receive_target'], (value or {}).get('receive_target', 'zh-Hans'))
                 self.assertTrue(repo.save(before))
                 after = ConfigRepository(path).load(environment={})
                 for key in ('auto_send', 'send_hotkey', 'send_target', 'receive_target'):

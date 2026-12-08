@@ -19,6 +19,13 @@ import sys
 import time
 import traceback
 
+def notify_game_started(tray):
+    if tray is not None and tray.icon is not None:
+        try:
+            tray.icon.notify('锁语已开启。右下角图标右键可以暂停 / 打开设置 / 退出。', brand.PRODUCT)
+        except Exception:
+            pass
+
 def run_desktop(
         *, args, config, translator, memory, local_cache, pending, usage_stats,
         glossary_hits, evidence_log, matchlog, stats, health,
@@ -32,9 +39,6 @@ def run_desktop(
         stop_pipeline()
 
     def on_exit(_legacy_ratios=None):
-        if not translator.retry_review_records():
-            overlay.panel_status=translator.review_error+'；退出未完成，请修复后重试'
-            return False
         overlay._exit_pending=True
         if game_controls is not None:
             game_controls.close()
@@ -42,9 +46,6 @@ def run_desktop(
             overlay.panel_status='正在结束当前识别或请求并保存；完成后自动退出'
             return False
         overlay._exit_pending=False
-        if not translator.retry_review_records():
-            overlay.panel_status=translator.review_error+'；退出未完成，可重试保存后关闭'
-            return False
         failures=[]
         def save_checked(label,operation):
             try:
@@ -136,14 +137,8 @@ def run_desktop(
                 )
                 if not tray.start():
                     tray = None
-                if tray is not None and tray.icon is not None:
-                    # 无窗口启动时，用户没有任何"它起来了"的反馈 ——
-                    # 右下角弹出的气泡就是那个反馈。
-                    try:
-                        tray.icon.notify("已在后台运行。右下角图标右键可以暂停 / 打开设置 / 退出。",
-                                         brand.PRODUCT)
-                    except Exception:
-                        pass
+                # Give quiet startup a visible confirmation as soon as the tray is ready.
+                notify_game_started(tray)
         except Exception as exc:
             print(f"[warn] 托盘没起来（不影响翻译）：{exc}")
             tray = None
@@ -185,6 +180,11 @@ def run_desktop(
         #     这一步保证的是「用户改的值**退出时不会被旧值改回去**」，
         #     也就是标了 live=False 的键「重开翻译器后生效」这句提示真的成立。
         persisted = config_service.merge_disk_into_memory(config, fresh)
+        mode = fresh['diagnostic_mode']
+        if mode != evidence_log.enabled:
+            evidence_log.set_enabled(mode)
+            applied.append('diagnostic_mode')
+        config_application['diagnostic_mode'] = application_result('diagnostic_mode', mode)
         if not any(entry.get('state') == 'failed' for entry in config_application.values()):
             live_watch['stamp'] = stamp
         runtime_watch['at'] = 0.0
@@ -225,10 +225,6 @@ def run_desktop(
             bucket = latency_samples['api' if message.source_tag == 'API' else 'local']
             bucket.append(round((at - message.first_seen_at) * 1000))
             del bucket[:-512]
-        if translator.review_queue is not None and message.request_id and review_session.includes(message):
-            if not translator.review_queue.mark_displayed(message.text, request_id=message.request_id,
-                    session_id=review_session.session_id, identity=message.identity.key, at=at, translation=message.translated):
-                overlay.status_queue.put('字幕审核回执保存失败；本条暂不进入待审核')
     display_monitor = DisplayMonitor(runtime_health, notify=display_notice, record=evidence_log.display,
                                      on_drawn=translation_drawn)
     def observe_display(messages, frame):
@@ -253,12 +249,12 @@ def run_desktop(
         if intent=='exit':
             overlay.close_assistant()
             return
+        if intent=='game_started':
+            notify_game_started(tray)
         if intent in {'pause','resume'}:
             live_state.set_paused(intent=='pause')
             runtime_watch['at']=0.0
             overlay.panel_status='已暂停翻译' if intent=='pause' else '已恢复翻译'
-        if intent=='retry_review':
-            overlay.panel_status=('审核记录已保存' if translator.retry_review_records() else translator.review_error)
         if getattr(overlay,'_exit_pending',False) and pipeline.finished:
             overlay.close_assistant()
             return
@@ -274,6 +270,8 @@ def run_desktop(
             from app.presentation.reasons import add_visible
             if not session_view.incoming(msg):
                 overlay.status_queue.put(FailureNotice('session_view', '本次会话记录未保存，请检查目录写入权限'))
+            if msg.source_tag == '原文':
+                continue
             add_visible(history,VisibleMessage(msg, now + lifetime(msg)))
             changed = True
 
@@ -385,21 +383,8 @@ def run_desktop(
                 tray.refresh()
             try:
                 from app.recognition.diagnostics import DIAGNOSTICS
-                from app.runtime.diagnostics import record
-                if region_capture is not None:
-                    from app.recognition.region import primary_geometry
-                    current = region_capture.current()
-                    geometry = dict(primary_geometry(), **region_capture.geometry)
-                    record(input_scope.APP_DIR, 'capture', 'ready' if current else 'blocked',
-                           code=geometry.pop('code', 'geometry'), **geometry)
                 running, foreground = desktop.process_running(desktop.GAME_EXE), desktop.game_in_foreground()
-                record(input_scope.APP_DIR, 'capture', 'snapshot', game=running, foreground=foreground, paused=live_state.is_paused())
                 ocr_state = DIAGNOSTICS.snapshot()
-                record(input_scope.APP_DIR, 'ocr', 'snapshot', confirmed=int(stats.get('confirmed', 0) or 0),
-                       backend=ocr_state.get('backend'))
-                record(input_scope.APP_DIR, 'translation', 'snapshot', translated=int(stats.get('translated_bubble', 0) or 0),
-                       pending=pipeline.pending_depth)
-                record(input_scope.APP_DIR, 'display', 'snapshot', waiting=display_monitor.layout_waiting)
                 runtime_status.write_runtime_status(paused=live_state.is_paused(),
                                      game_running=running,
                                      game_foreground=foreground,
@@ -410,7 +395,7 @@ def run_desktop(
                                      ocr_confirmed=int(stats.get("confirmed", 0) or 0),
                                      translated=int(stats.get("translated_bubble", 0) or 0),
                                      display_layout_waiting=display_monitor.layout_waiting,
-                                     review_record_error=translator.review_error,
+                                     review_record_error="",
                                      review_session_id=review_session.session_id,
                                      hard_offline=translator.hard_offline,
                                      request_session_id=usage_stats.request_session_id,

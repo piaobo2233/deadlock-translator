@@ -195,20 +195,6 @@ class CandidateUiAcceptance(unittest.TestCase):
         self.assertEqual(effective_target(config),'ko')
         self.assertIn('韩语',controls['status'].cget('text'))
 
-    def test_category_and_source_filters_preserve_translation_and_category_drafts(self):
-        path=store.data_path(self.root,'glossary.json')
-        glossary_ops.upsert(path,'Haze','幻影',cat='英雄')
-        glossary_ops.upsert(path,'wait','等一下',cat='聊天口语')
-        self.app.open_page('dictionary');d=self.app.dictionary
-        d.list.reveal('haze').invoke()
-        d.draft.delete('1.0','end');d.draft.insert('1.0','我的译名');d.category_draft.set('物品')
-        d.category.set('聊天口语');d.origin.set('个人词条');d.refresh()
-        self.assertEqual([r['key'] for r in d.rows],['wait'])
-        d.category.set('全部分类');d.refresh();d.list.reveal('haze').invoke()
-        self.assertEqual(d.draft.get('1.0','end-1c'),'我的译名')
-        self.assertEqual(d.category_draft.get(),'物品')
-        d.save_formal();self.assertEqual(next(r for r in glossary_ops.rows(path) if r['word']=='haze')['cat'],'物品')
-
     def test_cancelled_update_ignores_late_prepared_and_error_events(self):
         updater=self.app.updater
         updater.busy=True

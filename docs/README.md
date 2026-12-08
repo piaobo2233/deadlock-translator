@@ -1,5 +1,6 @@
 # 锁语 · LockLingo 文档
 
+- [1.3.0 更新说明](releases/v1.3.0.md)
 - [最新正式版](https://github.com/piaobo2233/deadlock-translator/releases/latest) · [发布说明与检查](releases/README.md) · [功能清单](releases/v1.0.0-features.md)
 - [安装与首次使用](guides/安装与首次使用.md) · [软件更新](guides/软件更新.md)
 - [接收与中文译英](guides/接收与中文转英文.md) · [个人识别区域](guides/个人识别区域.md)

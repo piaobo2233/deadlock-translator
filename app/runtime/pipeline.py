@@ -19,7 +19,7 @@ class TranslationPipeline:
     def __init__(self, source_factory, processor, *, health=None, paused=lambda: False,
                  stop_event=None, reliable=False, pending_limit=32, display_limit=24,
                  max_capture_restarts=3, restart_delay=3.0, log=print,
-                 network_limit=8, task_timeout=5.0, is_current=lambda candidate: True,
+                 network_limit=8, network_workers=1, task_timeout=5.0, is_current=lambda candidate: True,
                  clock=time.monotonic):
         if not math.isfinite(task_timeout) or task_timeout <= 0:
             raise ValueError("task_timeout must be finite and positive")
@@ -48,10 +48,15 @@ class TranslationPipeline:
         self._error_lock = threading.Lock()
         self.capture_thread = threading.Thread(target=self._capture, name="dl-capture", daemon=True)
         self.translation_thread = threading.Thread(target=self._translate, name="dl-translate", daemon=True)
-        self.network_thread = threading.Thread(target=self._network, name="dl-api", daemon=True)
+        if network_workers not in (1, 2):
+            raise ValueError("Expected one or two API workers")
+        self._network_threads = tuple(threading.Thread(target=self._network, name=f"dl-api-{i}", daemon=True)
+                                      for i in range(network_workers))
+        self.network_thread = self._network_threads[0]
+        self._workers_left = network_workers
         self.deadline_thread = threading.Thread(target=self._deadlines, name="dl-deadlines", daemon=True)
         self._threads = ((self.capture_thread, self.translation_thread)
-                         + ((self.network_thread,) if self.split else ())
+                         + (self._network_threads if self.split else ())
                          + ((self.deadline_thread,) if self.grouped else ()))
         self._started = False
         self._capture_owner_lock = threading.Lock()
@@ -79,7 +84,8 @@ class TranslationPipeline:
         if self.grouped:
             self.deadline_thread.start()
         if self.split:
-            self.network_thread.start()
+            for thread in self._network_threads:
+                thread.start()
         self.translation_thread.start()
         self.capture_thread.start()
 
@@ -255,6 +261,9 @@ class TranslationPipeline:
     def _deliver_group(self, group, work, result):
         result = group.result_for(work, result)
         if work.control.current() and not self.stop_event.is_set():
+            if result.successful and self.processor.request_key(work.candidate) != group.key:
+                self._trace(work.candidate, 'delivery', reason='config_changed', request_id=result.request_id)
+                return
             self._publish(work, self.processor.deliver_group(work, result))
         else:
             self._trace(work.candidate, 'delivery', reason='not_current', request_id=result.request_id,
@@ -263,22 +272,24 @@ class TranslationPipeline:
                     and not self.stop_event.is_set() and not self.paused()):
                 # Await one short refresh asynchronously. The API worker stays
                 # free for English; never draw until this exact identity is live.
-                self._offer(self._visual_deliveries, (work, result, time.monotonic() + .5),
+                self._offer(self._visual_deliveries, (work, result, time.monotonic() + .5, group.key),
                             PipelineStage.DISPLAY)
 
     def _refresh_deliveries(self):
         for _ in range(self._visual_deliveries.qsize()):
             try:
-                work, result, until = self._visual_deliveries.get_nowait()
+                work, result, until, key = self._visual_deliveries.get_nowait()
             except Empty:
                 return
             control = work.control
             unexpired = control.deadline is None or control.clock() < control.deadline
-            if control.current() and unexpired:
+            if self.processor.request_key(work.candidate) != key:
+                self._trace(work.candidate, 'delivery', reason='config_changed', request_id=result.request_id)
+            elif control.current() and unexpired:
                 self._publish(work, self.processor.deliver_group(work, result))
             elif (unexpired and not self.paused() and time.monotonic() < until
                     and not self.stop_event.is_set()):
-                self._offer(self._visual_deliveries, (work, result, until), PipelineStage.DISPLAY)
+                self._offer(self._visual_deliveries, (work, result, until, key), PipelineStage.DISPLAY)
             else:
                 self._trace(work.candidate, 'delivery', reason='not_current',
                             request_id=result.request_id)
@@ -314,7 +325,7 @@ class TranslationPipeline:
                     if (not group.closed and reservation is not None
                             and reservation.flight.done.is_set()):
                         # A direct caller may finish this reservation while
-                        # our sole API worker is busy with another query.
+                        # an API worker is busy with another query.
                         self._process_group(group)
                         continue
                     for work in group.take_expired():
@@ -391,10 +402,14 @@ class TranslationPipeline:
         try:
             self._consume(self.network, remote=True)
         finally:
-            self._network_finished.set()
-            if self.grouped:
-                self._deadlines_finished.wait()
-            self.outbox.close()
+            with self._group_lock:
+                self._workers_left -= 1
+                last = self._workers_left == 0
+            if last:
+                self._network_finished.set()
+                if self.grouped:
+                    self._deadlines_finished.wait()
+                self.outbox.close()
 
     def _consume(self, channel, *, remote=False):
         while not self.stop_event.is_set():

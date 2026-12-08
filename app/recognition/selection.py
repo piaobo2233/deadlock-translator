@@ -47,6 +47,7 @@ def select_candidate(variants, glossary, rules: RecognitionRules, *, early_known
     tried, consumed, admitted = [], [], []
     best = None
     best_rank = None
+    keep_verified_han = False
     for kind, raw in variants:
         consumed.append((kind, raw))
         if not raw:
@@ -73,8 +74,13 @@ def select_candidate(variants, glossary, rules: RecognitionRules, *, early_known
                 text = re.sub(r'\s+\|+\s*\Z', '', text)
         is_chat = rules.is_chat(text, glossary)
         if not skip_chinese and evidence is not None and evidence.verified:
-            from app.recognition.languages import native_chinese
-            is_chat = is_chat or native_chinese(text)
+            from app.recognition.languages import contains_han
+            is_chat = is_chat or contains_han(text)
+        # These calls otherwise lose to a later, unrelated script guess.
+        # Only the original body plus independent verification can admit them.
+        if (evidence is not None and evidence.verified and kind in ('body7', 'body6')
+                and re.fullmatch(r'(?:mid|ult|[1-9]\d?s)', text.strip(), re.I)):
+            is_chat = True
         if (not is_chat and evidence is not None and evidence.verified
                 and text[:1].isupper() and text[1:] == text[1:].lower()
                 and rules.word_count(text) >= 2):
@@ -92,6 +98,9 @@ def select_candidate(variants, glossary, rules: RecognitionRules, *, early_known
         if evidence is not None and evidence.verified:
             # Normal verified English retains its existing immediate exit.
             best = score, text, kind
+            if not skip_chinese:
+                from app.recognition.languages import contains_han
+                keep_verified_han = contains_han(text)
             break
         from app.recognition.source import comparable
         # A complete but weak reading may rank the OCR vote; it still cannot
@@ -123,7 +132,9 @@ def select_candidate(variants, glossary, rules: RecognitionRules, *, early_known
     if best is None:
         return CandidateSelection(reason="bad_ocr" if tried else "no_ocr", **details)
     score, text, kind = best
-    cleaned = rules.clean(text, glossary)
+    # Legacy cleanup can treat isolated Han words as a separate nickname.
+    # This candidate's complete body already agreed with an independent read.
+    cleaned = text.strip() if keep_verified_han else rules.clean(text, glossary)
     normalized = rules.normalize(cleaned)
     if (kind not in BODY_VARIANTS and any(k in BODY_VARIANTS for k, _ in consumed)
             and normalized.isalpha() and len(normalized) <= SHORT_FALLBACK_MAX):

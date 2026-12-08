@@ -125,6 +125,7 @@ class ContinuousWorkspace:
         if key == 'settings':
             app.game_resources.inspect()
             app.refresh_preferences()
+            app._refresh_feedback()
         elif key == 'dictionary':
             app.game_resources.inspect()
             app.dictionary.refresh()

@@ -6,9 +6,27 @@ import sys
 import threading
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.platform import tray
+
+
+class GameNotificationTests(unittest.TestCase):
+    def test_ready_tray_shows_assistant_started_balloon(self):
+        from gui.session import notify_game_started
+        instance = Mock()
+        notify_game_started(instance)
+        instance.icon.notify.assert_called_once()
+        self.assertIn('锁语已开启', instance.icon.notify.call_args.args[0])
+
+    def test_unavailable_or_blocked_notifications_do_not_interrupt_the_assistant(self):
+        from gui.session import notify_game_started
+        notify_game_started(None)
+        instance = Mock(icon=None)
+        notify_game_started(instance)
+        instance.icon = Mock()
+        instance.icon.notify.side_effect = OSError('notifications unavailable')
+        notify_game_started(instance)
 
 
 class FakeIcon:

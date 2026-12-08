@@ -8,6 +8,7 @@ import math
 import time
 
 from app.translation.migration import COLLECTIONS, _read_collection, _record, _unique_object
+from app.translation.builtins import obsolete_builtin
 from app.translation.query import QueryKey, normalize_query
 from app.translation.review import REVIEW_VERSION, approved_original
 from app.translation.text import normalize_text as legacy_normalize
@@ -24,6 +25,7 @@ class LocalRecord:
     usable: bool
     manual: bool
     expires_at: float | None = None
+    builtin: bool = False
 
 
 def select_authority(rows):
@@ -52,12 +54,15 @@ def read_receipts(path):
 
 class AuthorityView:
     def __init__(self, glossary_path, builtins=None, *, memory_path=None, cache_path=None,
-                 review_path=None, learning_path=None, learning_policy='', builtins_enabled=True):
+                 review_path=None, learning_path=None, learning_policy='', builtins_enabled=True,
+                 include_personal=True):
         glossary_path = Path(glossary_path).absolute()
         folder = glossary_path.parent
         self.paths = {"glossary": glossary_path,
                       "memory": Path(memory_path) if memory_path else folder / COLLECTIONS["memory"][0],
                       "cache": Path(cache_path) if cache_path else folder / COLLECTIONS["cache"][0]}
+        if not include_personal:
+            del self.paths["glossary"]
         self.review_path = Path(review_path) if review_path else folder / "ai_review.json"
         self.pending_path = folder / 'pending.json'
         self.builtins = {normalize_query(k): v for k, v in (builtins or {}).items()}
@@ -118,6 +123,7 @@ class AuthorityView:
         active_builtins = dict(self.builtins, **self.game_terms) if self.builtins_enabled else {}
         self.disabled_builtins = set() if self.builtins_enabled else set(self.builtins)
         self.values, self.sources = dict(active_builtins), {k: "glossary" for k in active_builtins}
+        self.builtin_keys = set(active_builtins)
         self.inactive, self.blocked, self.legacy_blocked = set(), set(), set()
         self.cache_deadlines = {}
         groups = defaultdict(list)
@@ -128,11 +134,15 @@ class AuthorityView:
                         and not value.get('deleted')):
                     self.disabled_builtins.add(normalize_query(raw_key))
                     continue
+                if isinstance(value, dict) and value.get('enabled', True) and not value.get('deleted'):
+                    if value.get('source') == 'api' or obsolete_builtin(normalize_query(raw_key), value):
+                        continue
                 key, record = self._classify(collection, ordinal, raw_key, value, receipts)
                 groups[key].append(record)
         for key, rows in groups.items():
             self.values.pop(key, None)
             self.sources.pop(key, None)
+            self.builtin_keys.discard(key)
             if key in self.inactive:
                 continue
             winner = select_authority(rows)
@@ -141,40 +151,14 @@ class AuthorityView:
                 continue
             self.values[key] = winner.translation
             self.sources[key] = winner.collection
+            if winner.builtin and active_builtins.get(key) == winner.translation:
+                self.builtin_keys.add(key)
             if winner.expires_at is not None:
                 self.cache_deadlines[key] = winner.expires_at
         if self.storage_error:
-            # A corrupt glossary might contain a user tombstone. Do not silently
-            # resurrect its builtins or charge a replacement request.
+            # Unavailable active storage must not trigger a replacement request.
             self.values, self.sources = {}, {}
         self.learning_values, self.learning_blocked, self.learning_error = {}, {}, False
-        try:
-            for row in self.learning_cache.read().values():
-                key = QueryKey.from_dict(row['query_key']).normalized
-                if row.get('deleted') or row.get('enabled') is False:
-                    self.learning_blocked[key] = 'inactive'
-                elif row.get('quality_version') != QUALITY_VERSION or row['policy_fingerprint'] != self.learning_policy:
-                    self.learning_blocked[key] = 'learning_incompatible'
-                else:
-                    self.learning_values[key] = row['translation']
-        except (OSError, ValueError, KeyError, TypeError):
-            self.learning_error = True
-
-        # Reject only the candidate value; an existing formal/manual entry wins.
-        info, reviews = _read_collection(self.pending_path)
-        if info['status'] not in {'readable', 'missing'}:
-            self.learning_error = True
-        for row in reviews.values():
-            if not isinstance(row,dict) or row.get('status','pending') not in {'pending','accepted','edited','rejected'}:
-                self.learning_error=True
-                continue
-            key = normalize_query(row.get('original') or row.get('normalized', ''))
-            if row.get('rereview_pending') and key not in self.values:
-                self.learning_values.pop(key, None)
-                self.learning_blocked[key] = 'review_pending'
-            if row.get('status') == 'rejected' and self.learning_values.get(key) == row.get('translation'):
-                self.learning_values.pop(key, None)
-                self.learning_blocked[key] = 'inactive'
 
     def _classify(self, collection, ordinal, raw_key, value, receipts):
         primary = COLLECTIONS[collection][1]
@@ -211,7 +195,7 @@ class AuthorityView:
         translation = entry.get(primary)
         if not isinstance(translation, str):
             translation = None
-        return canonical, LocalRecord(collection, translation, usable, manual, expires_at)
+        return canonical, LocalRecord(collection, translation, usable, manual, expires_at, trusted)
 
     def gate(self, text):
         key = QueryKey.from_text(text).normalized

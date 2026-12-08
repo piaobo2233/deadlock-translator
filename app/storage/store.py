@@ -73,7 +73,8 @@ BACKUP_PREFIX = "backup_"
 #     「一键备份」就会在用户最需要它的时候少一样东西。
 BACKUP_FILES = (
     "config.json",          # 设置
-    "glossary.json",        # 官方词库
+    "glossary.json",        # 旧个人词库
+    "game_terms_user.json", # 自定义游戏术语
     "translations.json",    # 翻译记忆
     "local_cache.json",     # Level 3 本地缓存（丢了只是下次多花点 API 钱）
     "ai_review.json",       # 内容绑定的 AI 复核记录（不代表人工认证）
@@ -183,7 +184,7 @@ def data_path(root, name) -> str:
     return os.path.join(data_dir(root), name)
 
 
-def migrate_root_data(root) -> list:
+def migrate_root_data(root, *, preserve_glossary=False) -> list:
     """把还在根目录的旧数据文件搬进 `data\\`，返回搬动的名字列表。
 
     [!] 为什么必须做：v1.0.0 的数据文件全在程序旁边。升级后如果只是
@@ -207,6 +208,8 @@ def migrate_root_data(root) -> list:
         return moved
 
     for name in MIGRATE_FILES:
+        if preserve_glossary and name == "glossary.json":
+            continue
         src = os.path.join(root, name)
         dst = os.path.join(target, name)
         if not os.path.exists(src) or os.path.exists(dst):

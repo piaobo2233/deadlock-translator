@@ -18,14 +18,21 @@ STAGES = {'capture', 'ocr', 'translation', 'display', 'input', 'resources', 'upd
 STATES = {'started', 'ready', 'blocked', 'failed', 'completed', 'cancelled', 'snapshot'}
 CODES = {'unknown', 'geometry', 'screen', 'region', 'preset', 'dpi', 'client', 'read', 'translate', 'verify',
          'replace', 'readback', 'send', 'clipboard', 'register', 'release', 'download', 'install',
-         'prepare', 'inspect', 'save', 'layout', 'timeout', 'network', 'backend', 'paused'}
+         'prepare', 'inspect', 'save', 'layout', 'timeout', 'network', 'backend', 'paused', 'api-test'}
 NUMBERS = {'width', 'height', 'dpi', 'elapsed_ms', 'confirmed', 'translated', 'waiting', 'errors',
            'pending', 'foreground', 'game', 'paused', 'destroy_ms', 'build_ms', 'layout_ms', 'idle_ms'}
 RECTS = {'client', 'region'}
-ENUMS = {'page': {'home', 'send', 'dictionary', 'recognition', 'api', 'cost', 'settings', 'onboarding'},
+ENUMS = {'provider': {'mymemory', 'deepseek', 'dashscope', 'openrouter', 'custom'},
+         'page': {'home', 'send', 'dictionary', 'recognition', 'api', 'cost', 'settings', 'onboarding'},
          'backend': {'resident', 'cli', 'stopped'},
          'region_source': {'reference16_9', 'saved_manual', 'recording16_10', 'personal'},
          'failure': {'OSError', 'TimeoutError', 'ValueError', 'RuntimeError', 'OtherError'}}
+
+
+
+def http_status(reason):
+    match = re.search(r'\bHTTP (\d{3})\b', reason or '')
+    return int(match[1]) if match and 100 <= int(match[1]) <= 599 else None
 
 
 def path(root):
@@ -39,6 +46,8 @@ def fields(value):
     for key, item in value.items():
         if key in NUMBERS and type(item) in (int, float, bool) and abs(item) <= 1e12 and math.isfinite(item):
             result[key] = round(item, 2)
+        elif key == 'http_status' and type(item) is int and 100 <= item <= 599:
+            result[key] = item
         elif key in RECTS and isinstance(item, (list, tuple)) and len(item) == 4 and all(
                 type(v) is int and abs(v) <= 100000 for v in item):
             result[key] = list(item)
@@ -73,7 +82,7 @@ def history(root, *, now=None):
             events.append(dict(at=row['at'], stage=row['stage'], state=row['state'], **fields(row)))
         if events:
             version = str(session.get('version', ''))
-            result.append(dict(id=session['id'], version=version if re.fullmatch(r'\d+\.\d+\.\d+(?:-beta\.\d+)?', version) else 'unknown',
+            result.append(dict(id=session['id'], version=version if re.fullmatch(r'\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?', version) else 'unknown',
                                stale=now-events[-1]['at'] > 10, events=events))
     return result
 
@@ -94,13 +103,13 @@ def record(root, stage, state, *, session=SESSION, **values):
                     version = (Path(root) / 'VERSION').read_text(encoding='utf-8-sig').strip()
                 except OSError:
                     version = 'unknown'
-                if len(version)>80 or not re.fullmatch(r'\d+\.\d+\.\d+(?:-beta\.\d+)?', version):version = 'unknown'
+                if len(version)>80 or not re.fullmatch(r'\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?', version):version = 'unknown'
                 current = dict(id=session, version=version, events=[])
                 sessions.append(current)
             event = dict(stage=stage, state=state, **fields(values))
             previous = next((row for row in reversed(current['events'])
                              if row['stage'] == stage and row.get('code') == event.get('code')), {})
-            if event == {k: v for k, v in previous.items() if k != 'at'}:
+            if event.get('code') != 'api-test' and event == {k: v for k, v in previous.items() if k != 'at'}:
                 return True
             current['events'].append(dict(at=now, **event))
             del current['events'][:-MAX_EVENTS]

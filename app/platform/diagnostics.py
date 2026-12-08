@@ -16,7 +16,7 @@
 
 import app.platform.desktop as desktop
 import app.platform.game_fonts as game_fonts
-import app.translation.local_glossary as local_glossary
+from app.translation.glossary import merge_glossary
 
 import os
 import platform
@@ -168,12 +168,12 @@ def run_checks(config: dict = None, root_dir: str = "") -> list:
     # ---- 5. 词库 ----
     glossary_n = 0
     try:
-        glossary_n = len(local_glossary.load_glossary(store.data_path(root_dir, "glossary.json")))
+        glossary_n = len(merge_glossary({}))
     except Exception:
         pass
     out.append(CheckResult(
-        "官方词库", OK if glossary_n else FAIL, f"{glossary_n} 条",
-        "" if glossary_n else "词库文件读不出来。删掉 glossary.json 重启会重新生成"))
+        "内置词库", OK if glossary_n else FAIL, f"{glossary_n} 条",
+        "" if glossary_n else "内置词库未能读取，请核对程序文件"))
 
     # ---- 6. 翻译记忆 ----
     memory_n = 0

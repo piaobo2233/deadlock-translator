@@ -35,10 +35,9 @@ def build_onboarding(parent, app):
     from gui import pages as p
     from app.config import onboarding
     from app.config.credentials import is_key_placeholder
-    from app.config.providers import DEEPSEEK, PROVIDERS
+    from app.config.providers import FREE_ENDPOINT, PROVIDERS, provider_label, draft_config
     from gui.game_settings import build_region_tools, connection_button
     from gui.secret_entry import SOURCE_LABELS
-    from gui.workspace import MODELS
 
     th, c = app.th, C
     config = p._load_config(app.root_dir)
@@ -75,8 +74,7 @@ def build_onboarding(parent, app):
     area = section(parent, th, "② 翻译服务商")
     text(area, th, "选预设会带出官方接口地址和默认模型；选「自定义兼容接口」后地址与模型都可以自己改。",
          small=True, muted=True, wraplength=820, justify="left").pack(anchor="w", pady=(0, 8))
-    initial_provider = (PROVIDERS[draft["provider"]] if draft["endpoint"] == DEEPSEEK["endpoint"]
-                        else PROVIDERS["custom"])
+    initial_provider = provider_label(draft)
     provider = th.tk.StringVar(value=initial_provider)
     from gui.api_help import build_help
     build_help(area,app,config,provider)
@@ -94,9 +92,7 @@ def build_onboarding(parent, app):
     key_field.grid(row=0, column=1, sticky="nsew")
     text(model_field, th, "模型", small=True, muted=True).pack(anchor="w", pady=(0, 6))
     model = th.tk.StringVar(value=draft["model"])
-    model_box = th.combobox(model_field, textvariable=model,
-                                values=tuple(dict.fromkeys((*MODELS, config["model"]))),
-                                state="normal", font=th.font)
+    model_box = th.combobox(model_field, textvariable=model, state="normal", font=th.font)
     model_box.pack(fill="x", ipady=5)
     text(key_field, th, "API Key", small=True, muted=True).pack(anchor="w", pady=(0, 6))
     key = th.tk.StringVar(value=draft.get("key", ""))
@@ -113,18 +109,15 @@ def build_onboarding(parent, app):
     endpoint_border, endpoint_entry = th.entry(area, endpoint)
     endpoint_border.pack(fill="x")
 
-    def select_provider(_event=None):
-        if provider.get() == PROVIDERS["deepseek"]:
-            endpoint.set(DEEPSEEK["endpoint"])
-            model.set(DEEPSEEK["model"])
-
-    provider_box.bind("<<ComboboxSelected>>", select_provider)
+    from gui.api_help import bind_presets
+    bind_presets(provider_box, provider, model_box, model, entry, key, endpoint_entry, endpoint, hint)
 
     def sync_draft(*_event):
         app._api_revision = getattr(app, '_api_revision', 0) + 1
         provider_key = next(k for k, v in PROVIDERS.items() if v == provider.get())
         draft.update(provider=provider_key, model=model.get(), endpoint=endpoint.get(),
                      key=key.get(), dirty=True)
+        invalidate_test()
     for variable in (provider, model, key, endpoint):
         variable.trace_add("write", sync_draft)
 
@@ -137,7 +130,7 @@ def build_onboarding(parent, app):
         from gui.api_save import persist_api_draft
         value = key.get().strip()
         current = p._load_config(app.root_dir)
-        if not value and current.key_source == "none":
+        if endpoint.get() != FREE_ENDPOINT and not draft_config(current, endpoint.get(), model.get(), value)['api_key']:
             app.set_status("还没有填写 API Key：填好后保存，或点「跳过」先只用离线词库", c["warn"])
             return
         if value and is_key_placeholder(value):
@@ -161,7 +154,7 @@ def build_onboarding(parent, app):
         else:
             app.watch_application_fields(patch | ({"api_key": value} if value else {}), prefix="接口")
         if marked:
-            app.set_status("接口已保存。回首页打开「联网翻译」后才会调用接口（会产生费用）；"
+            app.set_status("接口已保存。回首页打开「联网翻译」后将聊天正文发给所选服务；"
                            "关闭时只用离线词库 / 翻译记忆。", c["ok"])
         else:
             app.set_status("接口设置已保存，但「已完成引导」标记写入失败；已保存的接口仍可使用。",
@@ -185,11 +178,9 @@ def build_onboarding(parent, app):
     skip_button.pack(side="left", padx=(10, 0))
 
     def snapshot():
-        return dict(p._load_config(app.root_dir), endpoint=endpoint.get().strip(),
-                    model=model.get().strip(),
-                    api_key=key.get().strip() or p._load_config(app.root_dir)["api_key"])
+        return draft_config(p._load_config(app.root_dir), endpoint.get(), model.get(), key.get())
 
-    connection_button(actions, app, snapshot, status_parent=savebar)
+    invalidate_test = connection_button(actions, app, snapshot, status_parent=savebar)
     text(savebar, th, "测试连接只在你点击时发一次有界请求，可能产生少量费用；保存本身不联网。",
          small=True, muted=True, wraplength=820, justify="left").pack(anchor="w", pady=(8, 0))
     feedback = text(savebar, th, "", small=True, muted=True, wraplength=700, justify="left")
@@ -197,6 +188,6 @@ def build_onboarding(parent, app):
     feedback.bind("<Configure>",
                   lambda event: feedback.configure(wraplength=max(180, event.width - 12)))
     app._page_feedback = feedback
-    app.onboarding_controls = dict(provider=provider, provider_box=provider_box, model=model,
+    app.onboarding_controls = dict(provider=provider, provider_box=provider_box, model=model, model_box=model_box,
                                    key=key, endpoint=endpoint, save=save, skip=skip,
                                    hint=hint, connection=getattr(app, "connection_controls", None))

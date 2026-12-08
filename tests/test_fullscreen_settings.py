@@ -51,7 +51,8 @@ class FullscreenSettingsTests(unittest.TestCase):
         a=self.app;a.open_page('recognition');a.root.update()
         preview=a.display_preview
         preview.value.set(23);a.root.update()
-        self.assertEqual(preview.font.cget('size'),-23)
+        self.assertEqual(preview.translation_font.cget('size'), -23)
+        self.assertEqual(preview.reference_font.cget('size'), -16)
         labels=[preview.itemcget(item,'text') for item in preview.find_all() if preview.type(item)=='text']
         self.assertTrue(any('23 px' in label for label in labels))
         labels=[a.game_settings['schematic'].itemcget(item,'text') for item in a.game_settings['schematic'].find_all() if a.game_settings['schematic'].type(item)=='text']

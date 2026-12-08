@@ -76,6 +76,10 @@ def rows(path: str = "", hits=None, *, entries=None, config=None, official_terms
     config,_ = normalize_config(raw if isinstance(raw,dict) else {})
     merged = merge_glossary(entries, builtins_enabled=config['builtins_enabled'], official_terms=official_terms)
     metadata = {row['english'].casefold(): row for row in official_records} if config['builtins_enabled'] or include_reference else {}
+    if include_reference:
+        from app.translation.terms import community_references
+        for row in community_references():
+            metadata.setdefault(row['english'].casefold(), row)
     out = []
     references = DEFAULT_GLOSSARY if include_reference else {}
     for word in sorted(set(merged) | set(entries) | set(metadata) | set(references)):
@@ -92,17 +96,19 @@ def rows(path: str = "", hits=None, *, entries=None, config=None, official_terms
             status = STATUS_DISABLED
         stat = hits.get(word) if hits is not None else {}
         stat = stat or {}
+        reference_source = 'community' if official.get('source') == 'community' else 'official' if official else 'builtin'
         out.append({
             "__key": word,
             "word": word,
             "translation": merged.get(word) or str(entry.get("zh") or official.get('chinese') or references.get(word) or ""),
             "cat": str(entry.get("cat") or official.get('category') or ("聊天口语" if not in_file else "自定义")),
-            "official_name": str(official.get('english') or ''),
-            "aliases": list(dict.fromkeys(str(key) for key in (word, entry.get('original', word)) if key)),
+            "official_name": str(official.get('canonical') or official.get('english') or ''),
+            "aliases": list(dict.fromkeys(str(key) for key in
+                            (word, entry.get('original', word), *official.get('aliases', ())) if key)),
             "hits": int(stat.get("hits") or 0),
             "last_used": str(stat.get("last_used") or "").replace("T", " ")[:16],
             "status": status,
-            "source": str(entry.get("source") or ('official' if official else "builtin" if not in_file else "user")),
+            "source": str(entry.get("source") or ("user" if in_file else reference_source)),
             "in_file": "是" if in_file else "—",
             "__tag": "" if status == STATUS_ACTIVE else "flagged",
         })
@@ -209,7 +215,7 @@ def set_enabled(path: str, word: str, enabled: bool) -> bool:
 def is_reference(row):
     """Legacy exported builtins stay references unless their value was edited."""
     source = row.get('source')
-    if source == 'official':
+    if source in {'official', 'community'}:
         return True
     if source != 'builtin':
         return False

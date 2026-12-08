@@ -21,7 +21,7 @@ from gui.theme import COLORS, GAP, PAD
 
 # 键 → 归到哪一页。**每个 spec 键都必须出现在这里**（有用例守着）。
 INGAME_KEYS = ("translate_api", "font_size")
-SETTINGS_KEYS = ("api_key", "model", "close_action", "endpoint", "provider", "send_target", "receive_target",
+SETTINGS_KEYS = ("api_key", "model", "close_action", "endpoint", "provider", "send_target", "receive_target", "diagnostic_mode",
                  "input_translate_enabled", "capture_preset", "experimental_multilingual")
 HIDDEN_KEYS = ("price_in", "price_out", "only_in_game", "budget_session", "budget_daily",
                "ocr_interval", "ocr_votes", "tesseract", "chatlog_path", "dump_dir", "schema_version", "region_reselect",

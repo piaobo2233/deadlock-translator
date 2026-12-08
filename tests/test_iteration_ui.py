@@ -1,7 +1,6 @@
 """Real Tk session reader and correction controls on disposable data."""
 
 import app.translation.desktop_engine as desktop_translation
-import app.translation.policy as chat_policy
 import gc
 from pathlib import Path
 import tempfile
@@ -107,32 +106,8 @@ class SessionReaderTests(unittest.TestCase):
             self.reader.refresh()
             delete.assert_not_called()
 
-    def test_wrong_translation_without_receipt_never_requests_api(self):
-        message = self.message(request_id='fixture-request', source_tag='API')
-        self.session.incoming(message);self.reader.refresh()
-        self.reader.select(SessionView.message_key(message))
-        with patch('app.translation.client.ChatCompletionClient.request') as request:
-            self.reader.buttons['review'].invoke()
-            request.assert_not_called()
-        self.assertIn('没有可核对', self.app.status.cget('text'))
-
-    def test_processed_reopen_button_enters_real_editor_and_suspends_formal(self):
-        from app.storage.review_queue import ReviewQueue
-        queue = ReviewQueue(store.data_path(self.root,'pending.json'),store.data_path(self.root,'glossary.json'))
-        queue.record('move together','一起行动',request_id='request-fixture',
-            quality_checks=chat_policy._translation_quality_report('move together','一起行动',{}))
-        queue.mark_displayed('move together',request_id='request-fixture',session_id='a'*32,
-            identity=['a'*32,1,1],at=1,translation='一起行动')
-        row = queue.items()[0]
-        self.assertTrue(queue.decide(row['key'],'edit',token=row['token'],formal_token=row['formal_token'],translation='旧修订').saved)
-        self.app.open_page('dictionary');dictionary=self.app.dictionary
-        dictionary.pick('processed');dictionary.list.choose(row['key']);self.app.root.update()
-        button=next(w for w in dictionary.actions.winfo_children() if w.cget('text')=='重新审核此条')
-        with patch('app.translation.client.ChatCompletionClient.request') as request:
-            button.invoke();request.assert_not_called()
-        self.assertEqual(dictionary.state['tab'],'review')
-        self.assertEqual(dictionary.draft.get('1.0','end-1c'),'一起行动')
-        self.assertFalse(store.load_glossary_file(store.data_path(self.root,'glossary.json'))['move together']['enabled'])
+    def test_received_messages_keep_copy_actions_without_review_entries(self):
+        self.assertEqual(set(self.reader.buttons), {'original', 'translation', 'expand', 'latest'})
 
     def test_onboarding_test_result_is_expired_even_if_draft_changes_back(self):
         self.app.open_page('onboarding')

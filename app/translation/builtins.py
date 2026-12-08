@@ -1,7 +1,7 @@
 """Built-in exact phrases and official game terms, independent of desktop startup."""
 
-# 内置词汇库。首次运行会导出成 glossary.json，之后以文件为准（改文件优先）
-DEFAULT_GLOSSARY = {
+# 历史词表也用于 OCR 判断短词。它与玩家看到的离线译文分开。
+OCR_VOCABULARY = {
     # ---- 社交 / 应答 ----
     "gg": "打得好", "ggwp": "打得好，干得漂亮", "gg wp": "打得好，干得漂亮",
     "good game": "打得好", "wp": "干得漂亮", "well played": "干得漂亮",
@@ -144,3 +144,53 @@ DEFAULT_GLOSSARY = {
     # Standalone hero callout observed in chat, including before game data activation.
     "celeste": "赛凌",
 }
+
+# Stable whole-message callouts for offline use.
+_PHRASES = """
+gg|ggwp|gg wp|good game|wp|well played|nice one|gj|good job|ty|thx|thanks|thank you|tysm|yw|np|no problem
+gl|hf|glhf|sry|sorry|my bad|brb|omw|afk|nt|gj|hello|hi|ok|okay|yes|no|tyvm|pls|plz
+go go|gogo|gogogo|push mid|push lane|group up|all mid|go in|rotate mid|defend base|hold base
+split push|fall back|back off|regroup|focus him|focus the carry|cover me|help me|need help|need backup
+watch out|mia|he is missing|one sec|1 sec|hold on|behind you|behind us|on me|no ult|ult ready|on cd
+wait|go|stop|retreat|careful|run|help|flank|disengage|urn is up
+"""
+DEFAULT_GLOSSARY = {key: OCR_VOCABULARY[key] for line in _PHRASES.strip().splitlines()
+                    for key in line.split('|')}
+DEFAULT_GLOSSARY.update({
+    "cover the urn carrier": "掩护送瓮的人", "drop the urn": "把魂瓮放下",
+    "i have the urn": "魂瓮在我这", "they have the urn": "魂瓮在对面手里",
+    "contest urn": "去争魂瓮", "escort urn": "护送魂瓮",
+    "start mid boss": "开中 Boss", "don't start mid boss yet": "先别开中 Boss",
+    "they are on mid boss": "他们在打中 Boss", "steal rejuv": "去抢复生者",
+    "push the wave first": "先推这波兵线", "clear the wave": "清兵线",
+    "defend the walker": "守行者", "trade walkers": "互换行者",
+    "push left lane": "推左路", "push right lane": "推右路",
+    "defend left lane": "守左路", "defend right lane": "守右路",
+    "wait for my ult": "等我大招", "my ult is down": "我大招在冷却",
+    "wait for respawns": "等队友复活", "don't fight yet": "先别接团",
+    "group for urn": "集合打魂瓮", "fall back to base": "撤回家防守",
+    "не начинайте без меня": "等我到了再开", "защитите базу": "守家",
+    "今は戦わないで": "现在先别打", "集合してください": "请集合",
+    "같이 가자": "一起走", "궁 기다려": "等大招",
+    # Short calls selected after comparing Tongpin's maintained glossary.
+    "rdy": "准备好了", "not rdy": "还没就绪", "ult cd": "大招还在冷却",
+    "no ulti": "没大招", "w8 ult": "等大招",
+    "parry on cooldown": "招架还在冷却", "no stamina": "没耐力了",
+    "play safe": "稳一点", "wait for respawn": "等复活",
+    "slow push": "慢推兵线", "crash wave": "把这波兵送进塔",
+    "missing blue": "蓝路敌人不见了", "push yellow": "推黄路",
+    "defend purple": "守紫路", "help green": "帮一下绿路",
+    "не гонись": "别追", "ульт на кд": "大招还在冷却",
+    "несу урну": "我在送魂瓮", "защитите урну": "保护魂瓮",
+})
+
+
+def offline_phrase(text):
+    from app.translation.query import normalize_query
+    return DEFAULT_GLOSSARY.get(normalize_query(text))
+
+
+def obsolete_builtin(key, entry):
+    return (entry.get('source') == 'builtin' and key not in DEFAULT_GLOSSARY
+            and key in OCR_VOCABULARY and entry.get('zh') == OCR_VOCABULARY[key])
+

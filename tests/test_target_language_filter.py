@@ -89,10 +89,11 @@ class TargetLanguageFilterTests(unittest.TestCase):
             self.assertEqual(engine.client.request.call_count, 1)
             self.assertFalse((Path(folder)/'glossary.json').exists())
 
-    def test_processor_skips_chinese_when_target_is_chinese(self):
+    def test_processor_keeps_original_when_chinese_is_the_target(self):
         engine = Mock(target='zh-Hans')
         processor = TranslationProcessor(engine, is_chinese=native_chinese, chatlog=Mock(),
             matchlog=Mock(), stats={}, health=RuntimeHealth(), require_evidence=True, log=lambda _: None)
         text = '一起去中路'
-        self.assertIsNone(processor.prepare(ChatCandidate('', text, 'team', evidence=evidence(text, text))))
+        message = processor.prepare(ChatCandidate('', text, 'team', evidence=evidence(text, text)))
+        self.assertEqual((message.text, message.translated, message.reason_code), (text, '', 'same_language'))
         engine.translate_result.assert_not_called()

@@ -19,8 +19,10 @@ class GameMonitorTests(unittest.TestCase):
                 patch.object(game, '_updating', return_value=False), \
                 patch('app.platform.desktop.process_running', side_effect=states), \
                 patch('app.platform.desktop.translator_is_running', return_value=assistant), \
+                patch('app.runtime.panel_instance.request_exit', return_value=True) as action, \
                 patch.object(game, '_spawn') as spawn, patch.object(game.time, 'sleep'):
             game.watch('installation')
+            self.actions = action.call_args_list
             return spawn.call_args_list
 
     def test_only_game_launch_edges_start_the_assistant(self):
@@ -31,11 +33,60 @@ class GameMonitorTests(unittest.TestCase):
     def test_enabling_during_game_starts_once_and_manual_exit_is_respected(self):
         self.assertEqual(len(self.watch_states([True, True, True, True])), 1)
 
+    def test_game_process_starts_assistant_without_foreground_or_match_state(self):
+        # A newly launched game in the lobby only needs its process to exist.
+        with patch.object(game, 'is_enabled', side_effect=[True, False]), \
+                patch.object(game, '_updating', return_value=False), \
+                patch('app.platform.desktop._processes', return_value=iter([(123, 'deadlock.exe')])), \
+                patch('app.platform.desktop.game_in_foreground', return_value=False) as foreground, \
+                patch('app.platform.desktop.translator_is_running', return_value=False), \
+                patch.object(game, '_spawn') as spawn, patch.object(game.time, 'sleep'):
+            game.watch('installation')
+        spawn.assert_called_once_with('installation', '--no-panel')
+        foreground.assert_not_called()
+
     def test_existing_assistant_is_not_started_again(self):
         self.assertEqual(self.watch_states([True, True], assistant=True), [])
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(self.actions[0].kwargs, dict(action='game_started'))
+
+    def test_game_exit_requests_normal_shutdown_only_once(self):
+        self.watch_states([False, True, True, False, False])
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(self.actions[0].args, ('installation',))
+        self.assertEqual(self.actions[0].kwargs, {})
+
+    def test_game_exit_also_closes_an_already_running_assistant(self):
+        self.assertEqual(self.watch_states([True, False, False], assistant=True), [])
+        self.assertEqual(len(self.actions), 2)
+        self.assertEqual(self.actions[-1].kwargs, {})
+
+    def test_game_exit_during_assistant_initialization_retries_until_ready(self):
+        with patch.object(game, 'is_enabled', side_effect=[True]*4+[False]), \
+                patch.object(game, '_updating', return_value=False), \
+                patch('app.platform.desktop.process_running', side_effect=[True, False, False, False]), \
+                patch('app.platform.desktop.translator_is_running', return_value=False), \
+                patch('app.runtime.panel_instance.request_exit', side_effect=[False, True]) as action, \
+                patch.object(game, '_spawn') as spawn, patch.object(game.time, 'sleep'):
+            spawn.return_value.poll.return_value = None
+            game.watch('installation')
+        self.assertEqual(action.call_count, 2)
+        spawn.assert_called_once()
+
+    def test_failed_start_does_not_leave_an_exit_request_for_a_future_assistant(self):
+        with patch.object(game, 'is_enabled', side_effect=[True]*4+[False]), \
+                patch.object(game, '_updating', return_value=False), \
+                patch('app.platform.desktop.process_running', side_effect=[True, False, False, False]), \
+                patch('app.platform.desktop.translator_is_running', return_value=False), \
+                patch('app.runtime.panel_instance.request_exit', return_value=False) as action, \
+                patch.object(game, '_spawn') as spawn, patch.object(game.time, 'sleep'):
+            spawn.return_value.poll.return_value = 1
+            game.watch('installation')
+        action.assert_called_once_with('installation')
 
     def test_no_game_does_not_launch_anything(self):
         self.assertEqual(self.watch_states([False, False, False]), [])
+        self.assertEqual(self.actions, [])
 
     def test_update_stops_monitor_before_any_launch(self):
         with patch.object(game, 'is_enabled', return_value=True), \
@@ -58,6 +109,18 @@ class GameMonitorTests(unittest.TestCase):
         with patch.object(game, 'is_enabled', return_value=False), patch.object(game, '_acquire_watcher') as acquire:
             self.assertEqual(game.run(), 0)
         acquire.assert_not_called()
+
+    def test_game_started_notification_uses_the_verified_one_shot_session_mailbox(self):
+        from app.runtime import panel_instance
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(panel_instance, 'process_info', return_value=dict(pid=123, born=456)), \
+                patch.object(panel_instance, 'alive', return_value=True), \
+                patch.object(panel_instance, 'submit', return_value=False):
+            record = panel_instance.begin_translator(root)
+            self.assertTrue(panel_instance.request_exit(root, action='game_started'))
+            self.assertEqual(panel_instance.consume_action(root, dict(record, token='f'*32)), '')
+            self.assertEqual(panel_instance.consume_action(root, record), 'game_started')
+            self.assertEqual(panel_instance.consume_action(root, record), '')
 
     def test_source_helper_dispatch_precedes_application_bootstrap(self):
         entry = Path(__file__).resolve().parents[1] / 'scripts/run.py'
@@ -93,6 +156,30 @@ class GameMonitorTests(unittest.TestCase):
                 patch.object(game, '_remove_legacy') as retire, patch.object(game, '_spawn') as spawn:
             launcher.upgrade_owned_autostart('installation')
         retire.assert_called_once_with('installation');spawn.assert_not_called()
+
+    def test_update_reopened_panel_resumes_watcher_without_starting_translator(self):
+        from app import cli
+        from app.platform import launcher
+        with patch.object(cli.input_scope, 'APP_DIR', 'installation'), \
+                patch.object(launcher, 'upgrade_owned_autostart') as resume, \
+                patch('gui.app.run', return_value=0) as panel:
+            self.assertEqual(cli.dispatch(cli.parse_args(['--panel', '--page', 'settings']), {}), 0)
+        resume.assert_called_once_with('installation')
+        panel.assert_called_once_with('installation', initial='settings', parent_pid=0)
+
+    def test_panel_remains_available_if_watcher_restore_fails(self):
+        from app import cli
+        with patch('app.platform.launcher.upgrade_owned_autostart', side_effect=OSError('denied')), \
+                patch('gui.app.run', return_value=0) as panel:
+            self.assertEqual(cli.dispatch(cli.parse_args(['--panel']), {}), 0)
+        panel.assert_called_once()
+
+    def test_attached_panel_does_not_restart_the_parents_watcher(self):
+        from app import cli
+        with patch('app.platform.launcher.upgrade_owned_autostart') as resume, \
+                patch('gui.app.run', return_value=0):
+            self.assertEqual(cli.dispatch(cli.parse_args(['--panel', '--parent-pid', '123']), {}), 0)
+        resume.assert_not_called()
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows user startup integration')

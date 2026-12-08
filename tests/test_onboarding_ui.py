@@ -83,7 +83,7 @@ class OnboardingUiTests(unittest.TestCase):
     def test_fresh_install_opens_guide_and_skip_marks_offline_only(self):
         with patch("app.config.providers.test_connection") as request:
             controls = self.open_guide()
-            self.assertEqual(controls["provider"].get(), "DeepSeek")
+            self.assertEqual(controls["provider"].get(), "MyMemory · 免费免密钥")
             self.button("跳过，先用离线词库").invoke()
             self.app.root.update()
             self.assertEqual(self.app.current, "home")
@@ -155,6 +155,9 @@ class OnboardingUiTests(unittest.TestCase):
 
     def test_mask_and_failed_save_keep_draft_and_leave_marker_unset(self):
         controls = self.open_guide()
+        controls["provider"].set("DeepSeek")
+        controls["provider_box"].event_generate("<<ComboboxSelected>>")
+        self.app.root.update()
         controls["key"].set("********")
         self.button("保存并开始").invoke()
         self.app.root.update()
@@ -162,7 +165,7 @@ class OnboardingUiTests(unittest.TestCase):
         self.assertFalse(onboarding.is_complete(self.root))
         self.assertEqual(controls["key"].get(), "********")
         controls["key"].set("fixture-new-key")
-        with patch.object(ConfigRepository, "save_key", return_value=False):
+        with patch.object(ConfigRepository, "save_api_profile", return_value=False):
             self.button("保存并开始").invoke()
             self.app.root.update()
         self.assertIn("保存失败", self.app.status.cget("text"))
@@ -171,6 +174,9 @@ class OnboardingUiTests(unittest.TestCase):
 
     def test_blank_key_cannot_finish_the_guide(self):
         controls = self.open_guide()
+        controls["provider"].set("DeepSeek")
+        controls["provider_box"].event_generate("<<ComboboxSelected>>")
+        self.app.root.update()
         self.button("保存并开始").invoke()
         self.app.root.update()
         self.assertIn("还没有填写 API Key", self.app.status.cget("text"))
@@ -186,6 +192,7 @@ class OnboardingUiTests(unittest.TestCase):
         self.app.root.update()
         self.assertEqual(controls["endpoint"].get(), "https://api.deepseek.com/chat/completions")
         self.assertEqual(controls["model"].get(), "deepseek-flash")
+        self.assertEqual(tuple(controls["model_box"].cget("values")), ("deepseek-flash", "deepseek-v4-pro"))
 
     def test_connection_request_happens_only_after_the_click(self):
         with patch("app.config.providers.test_connection", return_value=(True, "连接成功")) as request:
@@ -242,6 +249,9 @@ class OnboardingUiTests(unittest.TestCase):
 
     def test_marker_failure_does_not_claim_api_save_failed(self):
         controls = self.open_guide()
+        controls["provider"].set("DeepSeek")
+        controls["provider_box"].event_generate("<<ComboboxSelected>>")
+        self.app.root.update()
         controls["key"].set("fixture-save-key")
         with patch.object(onboarding, "mark_complete", return_value=False):
             controls["save"]()
@@ -258,7 +268,7 @@ class OnboardingUiTests(unittest.TestCase):
             # Keep the worker held across construction of the continuous UI;
             # the assertion below verifies it remains busy until release.set.
             self.assertTrue(release.wait(30))
-            return {'snapshot': {'build_id': 'fixture'}}
+            return {'snapshot': {'build_id': 'fixture'}, 'terms': {'terms': []}}
         with patch.object(service, 'inspect', return_value=(None, '尚未准备')), \
                 patch.object(service, 'discover', return_value=Path('fixture')), \
                 patch.object(service, 'prepare', side_effect=prepare) as operation, \
@@ -276,7 +286,7 @@ class OnboardingUiTests(unittest.TestCase):
             self.app.root.update()
             release.set()
             self.wait_until(lambda: not manager.busy)
-            self.assertIn('请重启助手', manager.controls['status'].cget('text'))
+            self.assertIn('重启助手后用于对局翻译', manager.controls['status'].cget('text'))
             self.assertEqual(operation.call_count, 1)
             network.assert_not_called()
             self.assertFalse(self.errors)

@@ -90,7 +90,8 @@ class SharedRequest:
                     return (legacy, False, 0,
                             self.result[3] if len(self.result) > 3 else "",
                             self.result[4] if len(self.result) > 4 else None,
-                            bool(self.attempts or self.result[2]))
+                            bool(self.attempts or self.result[2]),
+                            self.result[6] if len(self.result) > 6 else None)
             return (("", "expired"), False, 0, self.request_id, None, bool(self.attempts))
         finally:
             self.unsubscribe(control)

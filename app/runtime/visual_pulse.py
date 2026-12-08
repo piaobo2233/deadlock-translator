@@ -211,7 +211,7 @@ class VisualPulse:
                         self.event('unverified_ocr_conflict')
                         return True,None
             return True,self.tracker.feed(text,width=region.rect[2],box=box,captured_at=first_seen_at,
-                                          can_emit=source_verified)
+                                          can_emit=source_verified, frame_at=captured_at)
 
     def touch_current(self,image,region,captured_at,text):
         with self._lock:
@@ -253,6 +253,26 @@ class VisualPulse:
             typing = captured_at - self._last_typing_at < self.TYPING_CAPTURE_HOLD
             changed = (self._new_activity(self._latest[2] if self._latest else (), bodies)
                        if self.activity is not None else False)
+            previous = self._latest[2] if self._latest else ()
+            moves = self._stack_moves(previous, bodies)
+            positions = {}
+            for old in previous:
+                if old.mask is None:
+                    continue
+                if old.box in moves:
+                    positions[old.box] = bodies[moves[old.box]].box
+                    continue
+                current = [b for b in bodies if b.mask is not None
+                           and same_body_box(old.box, b.box, scale=self.scale)]
+                if len(current) != 1 or not same_glyphs(old.mask, current[0].mask):
+                    continue
+                # New identical neighbours can be either the old or the new row.
+                if len(bodies) > len(previous) and any(
+                        b is not current[0] and b.mask is not None and nearby(old.box, b.box)
+                        and same_glyphs(old.mask, b.mask) for b in bodies):
+                    continue
+                positions[old.box] = current[0].box
+            self.tracker.follow_pending(positions)
             self._observed_at = captured_at
             self._latest = (image, captured_at, bodies)
             self._history.append((captured_at, bodies))
@@ -261,7 +281,7 @@ class VisualPulse:
                                 if self.tracker.identity_matches(ref.identity)}
             references = list(self._references.values())
             if references:
-                self._apply(references, bodies, captured_at)
+                self._apply(references, bodies, captured_at, moves)
         if self.activity is not None:
             with self._lock:
                 tracking = any(self.tracker.identity_matches(ref.identity) for ref in self._references.values())
@@ -299,6 +319,7 @@ class VisualPulse:
             self._observed_at = observed_at
             self._last_typing_at = -math.inf
             self._latest = None
+            self.tracker.follow_pending({})
             self._detections.clear()
             self._history.append((observed_at, None))
             references = list(self._references.values())
@@ -328,15 +349,48 @@ class VisualPulse:
         if type(at) not in (int, float) or not math.isfinite(at):
             raise ValueError("Finite visual time required")
 
+    @staticmethod
+    def _stack_moves(previous, bodies):
+        """Match an upward scroll by row order, requiring a second row as evidence."""
+        moves = {}
+        for old in previous:
+            if old.mask is None:
+                continue
+            x = old.box[0]
+            before = sorted((b for b in previous if b.mask is not None and abs(b.box[0]-x) <= 4),
+                            key=lambda b: b.box[1])
+            if before[0] is not old:
+                continue
+            after = sorted((i for i, b in enumerate(bodies) if b.mask is not None and abs(b.box[0]-x) <= 4),
+                           key=lambda i: bodies[i].box[1])
+            if len(after) < max(2, len(before)) or len(after) > len(before)+1:
+                continue
+            dy = old.box[1] - bodies[after[0]].box[1]
+            if not 4 < dy <= max(40, old.box[3]*1.5):
+                continue
+            if len(after) > len(before) and abs(bodies[after[-1]].box[1]-before[-1].box[1]) > 12:
+                continue
+            pairs = list(zip(before, after))
+            if all(abs(b.box[1]-bodies[i].box[1]-dy) <= 3 and same_glyphs(b.mask, bodies[i].mask)
+                   for b, i in pairs):
+                # A single old word with two identical successors is ambiguous.
+                if len(before) == 1 and same_glyphs(old.mask, bodies[after[-1]].mask):
+                    continue
+                moves.update((b.box, i) for b, i in pairs)
+        return moves
+
     def _continuous(self, reference, history, captured_at):
         self._validate_time(captured_at)
         if not history or captured_at < history[0][0] or captured_at > history[-1][0]:
             return None
         start = max(i for i,(at,_) in enumerate(history) if at <= captured_at)
+        previous = ()
         for _,bodies in history[start:]:
             if bodies is None:
                 return None
-            state,chosen = self._select(reference,bodies)
+            moves = self._stack_moves(previous, bodies)
+            previous = bodies
+            state,chosen = self._select(reference,bodies, moves)
             if state is not Presence.PRESENT:
                 return None
             reference = replace(reference, body=self._follow_body(reference.body,bodies[chosen]))
@@ -351,7 +405,11 @@ class VisualPulse:
         return VisualBody(current.box,reference.mask,current.text_box,shifted_context(reference.context,dx,dy))
 
     @staticmethod
-    def _select(ref, bodies):
+    def _select(ref, bodies, moves=None):
+        if moves and ref.body.box in moves:
+            index = moves[ref.body.box]
+            if same_glyphs(ref.body.mask, bodies[index].mask):
+                return Presence.PRESENT, index
         near = [index for index, body in enumerate(bodies) if nearby(ref.body.box, body.box)]
         matches = [i for i in near if bodies[i].mask is not None and same_glyphs(ref.body.mask, bodies[i].mask)]
         matches.sort(key=lambda i: distance(ref.body.box, bodies[i].box))
@@ -362,8 +420,8 @@ class VisualPulse:
             return Presence.UNKNOWN, None
         return Presence.PRESENT, matches[0]
 
-    def _apply(self, references, bodies, at):
-        selected = {ref.identity.bubble_id: self._select(ref,bodies) for ref in references}
+    def _apply(self, references, bodies, at, moves=None):
+        selected = {ref.identity.bubble_id: self._select(ref,bodies,moves) for ref in references}
         claims = Counter(chosen for _,chosen in selected.values() if chosen is not None)
         states = {}
         for ref in references:

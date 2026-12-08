@@ -90,22 +90,21 @@ class ProcessedCleanupTests(unittest.TestCase):
         self.queue.record(row['original'], '一起前进', request_id='different-translation')
         self.assertEqual(sum(row['status'] == 'pending' for row in self.queue.items()), 1)
 
-    def test_journal_recovery_and_rejection_do_not_reopen_hidden_record(self):
+    def test_translation_and_restart_keep_old_hidden_record_without_new_candidate(self):
         engine = self.engine()
         self.assertTrue(engine.translate_result('move together').successful)
-        row = self.row('move together')
-        self.assertTrue(self.queue.decide(row['key'], 'reject', token=row['token'],
-                                        formal_token=row['formal_token']).saved)
-        self.assertTrue(self.hide(self.row('move together')).saved)
+        self.assertEqual(self.queue.items(), [])
+        old = self.processed(action='reject')
+        self.assertTrue(self.hide(old).saved)
+
         restarted = self.engine()
-        self.assertTrue(restarted.retry_review_records())
+        result = restarted.translate_result('move together')
+        self.assertTrue(result.successful)
+        self.assertNotEqual(result.source, 'learning_cache')
         rows = self.queue.items()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['status'], 'rejected')
         self.assertTrue(rows[0]['hidden_at'])
-        result = restarted.translate_result('move together')
-        self.assertNotEqual(result.source, 'learning_cache')
-        self.assertEqual(sum(row['status'] == 'pending' for row in self.queue.items()), 0)
 
     def test_legacy_save_and_restart_preserve_hidden_marker(self):
         row = self.processed(action='reject')

@@ -133,10 +133,11 @@ class ProcessorTests(unittest.TestCase):
         self.assertEqual([record.message.overlay_payload()[6] for record in visible], ["API", "词汇库"])
         self.assertEqual(api.overlay_payload()[4:6], ((1, 2, 3, 4), 7))
 
-    def test_chinese_skips_translator(self):
-        self.assertIsNone(self.processor(self.candidate("你好")))
+    def test_same_language_preserves_original_without_translating(self):
+        result = self.processor(self.candidate("请守住左路"))
+        self.assertEqual((result.text, result.translated, result.reason_code), ("请守住左路", "", "same_language"))
         self.translator.translate.assert_not_called()
-        self.assertEqual(self.stats["chinese_skipped"], 1)
+        self.assertEqual(self.stats["recognized_original_only"], 1)
 
     def test_duplicate_and_new_bubble(self):
         self.processor(self.candidate())

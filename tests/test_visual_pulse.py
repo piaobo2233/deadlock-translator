@@ -34,6 +34,63 @@ class VisualPulseTests(unittest.TestCase):
         self.assertTrue(self.pulse.bind(identity, image, body, self.now))
         return identity
 
+    def test_pending_votes_follow_a_unique_scroll_and_ignore_replayed_capture(self):
+        self.tracker.threshold = 3
+        go, help_row = (synthetic_chat((word,))[25:76, 30:258] for word in ('go', 'help'))
+        image = np.zeros((230, 320, 3), np.uint8)
+        image[110:161, 50:278] = go
+        self.boxes = [(50, 110, 228, 51)]
+        body = locate_body(image, self.boxes[0])
+        for at in (10., 10., 10., 10.15):
+            self.now = at
+            self.pulse.update(image, at)
+            self.assertEqual(self.pulse.feed_current(image, body, at, 'go', 10.), (True, None))
+        self.now = 10.3
+        image[50:101, 50:278] = go
+        image[110:161, 50:278] = help_row
+        self.boxes.insert(0, (50, 50, 228, 51))
+        self.pulse.update(image, self.now)
+        moved = locate_body(image, self.boxes[0])
+        self.assertEqual(self.pulse.feed_current(image, moved, self.now, 'go', self.now), (True, 'go'))
+        self.assertEqual(self.tracker.snapshot_of(self.tracker.last_id).first_seen_at, 10.)
+
+    def test_pending_votes_cannot_cross_capture_failure_or_replacement(self):
+        for replacement in (None, 'no'):
+            self.setUp()
+            self.tracker.threshold = 3
+            image = synthetic_chat(('go',))
+            self.boxes = [(0, 0, image.shape[1], image.shape[0])]
+            body = locate_body(image, self.boxes[0])
+            for at in (10., 10.15, 10.45):
+                self.now = at
+                if at == 10.45:
+                    if replacement:
+                        self.pulse.update(synthetic_chat((replacement,)), 10.3)
+                    else:
+                        self.pulse.unavailable(10.3)
+                self.pulse.update(image, at)
+                self.assertEqual(self.pulse.feed_current(image, body, at, 'go', at), (True, None))
+
+    def test_identical_confirmed_rows_follow_the_same_upward_scroll(self):
+        image = np.zeros((270, 330, 3), np.uint8)
+        go = synthetic_chat(('go',))[25:76, 30:258]
+        self.boxes = [(50, y, 228, 51) for y in (100, 160)]
+        for _, y, _, _ in self.boxes:
+            image[y:y+51, 50:278] = go
+        self.pulse.update(image, self.now)
+        ids = []
+        for box in self.boxes:
+            body = locate_body(image, box)
+            self.tracker.feed('go', box=body.tracking_box)
+            ids.append(self.tracker.snapshot_of(self.tracker.last_id))
+            self.assertTrue(self.pulse.bind(ids[-1], image, body, self.now))
+        self.now += .12
+        self.boxes.insert(0, (50, 40, 228, 51))
+        image[40:91, 50:278] = go
+        image[160:211, 50:278] = synthetic_chat(('help',))[25:76, 30:258]
+        self.pulse.update(image, self.now)
+        self.assertEqual([self.tracker.box_for(i)[1] for i in ids], [40, 100])
+
     def test_local_pixel_recheck_survives_coarse_detector_miss_but_not_absence(self):
         image = synthetic_chat(("wait for me",))
         identity = self.bind(image, "wait for me")

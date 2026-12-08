@@ -244,7 +244,9 @@ class RequestAccountingTests(unittest.TestCase):
             result = engine.translate_result("together", control=control)
         self.assertFalse(result.successful)
         self.assertEqual((result.source, result.api_attempts), ("expired", 1))
-        self.assertTrue(result.save_receipt.saved)
+        self.assertIsNone(result.save_receipt)
+        self.assertEqual(engine.journal.read("together")["state"], "validated")
+        self.assertFalse(Path(self.glossary).exists())
         self.assertEqual(self.engine().translate_result("together").api_attempts, 0)
         self.assertAlmostEqual(self.cost()["amount"], .00014)
 
@@ -342,10 +344,9 @@ class RequestAccountingTests(unittest.TestCase):
                 self.assertFalse(self.usage.health()["ok"])
                 glossary_ops.upsert(self.glossary, "gg", "打得好")
                 restarted = self.engine()
-                # Review recovery observes the same damaged journal before the
-                # accounting gate; both must stop HTTP and preserve evidence.
+                # Successful translations no longer pass through an automatic review queue.
                 blocked = restarted.translate_result("wait me")
-                self.assertEqual(blocked.source, "review_storage")
+                self.assertEqual(blocked.source, "accounting")
                 self.assertFalse(blocked.successful)
                 self.assertEqual(blocked.api_attempts, 0)
                 self.assertEqual(restarted.translate_result("gg").api_attempts, 0)

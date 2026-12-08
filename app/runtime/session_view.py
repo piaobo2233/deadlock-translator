@@ -35,9 +35,10 @@ class SessionView:
             return False
 
     def incoming(self, message):
+        from app.storage.recognition_evidence import RecognitionEvidenceLog
         return self.add(message.text, message.translated, 'receive', who=message.who,
-            id=self.message_key(message), successful=message.successful,
-            request_id=message.request_id, source=message.source_tag,
+            evidence_key=RecognitionEvidenceLog.key(message), id=self.message_key(message), successful=message.successful,
+            request_id=message.request_id, source=message.source_tag, trace=message.trace,
             reason=message.reason_code, display='waiting' if message.successful else 'unavailable')
 
     @staticmethod

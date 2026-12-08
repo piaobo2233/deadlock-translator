@@ -804,6 +804,22 @@ def _find_by_blobs(mn, mx, bright_loose, dark, scale, min_h, origin=(0, 0), *, i
     return out
 
 
+def _punctuation_pair(gray):
+    """Two detached bottom dots under two stems can be misread as a Latin word."""
+    _, _, components, _ = cv2.connectedComponentsWithStats((gray < 120).astype(np.uint8))
+    if len(components) != 5:
+        return False
+    parts = sorted(components[1:], key=lambda row: row[1])
+    top, bottom = parts[:2], parts[2:]
+    for stem, dot in zip(sorted(top, key=lambda row: row[0]), sorted(bottom, key=lambda row: row[0])):
+        x, y, w, h, _ = stem
+        dx, dy, dw, dh, _ = dot
+        if not (h >= 3*dh and .6*dh <= dw <= 1.5*dh and 0 < dy-y-h <= dh
+                and abs(dx+dw/2-x-w/2) <= max(1, w*.2)):
+            return False
+    return abs(bottom[0][1]-bottom[1][1]) <= 1
+
+
 def ocr_variants(img, box, *, screen=None, region=None, deadline=None, max_workers=4,
                  preferred_read=None, language_hint='', include_chinese=False):
     """Yield body-first OCR, then bounded fallbacks on validated bodies.
@@ -832,12 +848,10 @@ def ocr_variants(img, box, *, screen=None, region=None, deadline=None, max_worke
         return
     crop = padded_text(img, body, scale=scale)
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    if body.line_count == 1 and body.text_rect[2] <= 40*scale and _punctuation_pair(gray):
+        return
     mode = 6 if body.line_count > 1 else 7
     from app.recognition.languages import script_model, foreign_chat
-    from app.recognition.resident import script_data_name
-    model_dir = Path(__file__).resolve().parent / 'models'
-    if include_chinese:
-        yield ('body_zh', _read_script(_enlarge(gray, 3), mode, 'chi_sim', deadline=deadline))
     def script_readings(language):
         if deadline is not None and time.monotonic() >= deadline:
             return
@@ -865,7 +879,7 @@ def ocr_variants(img, box, *, screen=None, region=None, deadline=None, max_worke
                 yield ('body_rus', _read_script(_enlarge(single, 2), 13, language, deadline=deadline))
                 fixed = cv2.threshold(single, 150, 255, cv2.THRESH_BINARY)[1]
                 yield ('body_rus', _read_script(_enlarge(fixed, 2), 7, language, deadline=deadline))
-        factor = 4 if language == 'kor' or script_data_name(language, model_dir) == 'jpn_quality' else 3
+        factor = 4 if language == 'kor' else 3
         nearest = cv2.resize(gray, None, fx=factor, fy=factor, interpolation=cv2.INTER_NEAREST)
         # Small script strokes survive nearest-neighbour enlargement more
         # consistently across compressed frames. Keep cubic as fallback.
@@ -890,6 +904,8 @@ def ocr_variants(img, box, *, screen=None, region=None, deadline=None, max_worke
     hint = script_model(preferred) if _RECEIVE_MODEL != 'eng' else ''
     if not hint:
         yield (f"body{mode}", preferred)
+        if include_chinese and (deadline is None or time.monotonic() < deadline):
+            yield ('body_zh', _read_script(_enlarge(gray, 3), mode, 'chi_sim', deadline=deadline))
     if deadline is not None and time.monotonic() >= deadline:
         return
     if _RECEIVE_MODEL != 'eng':
@@ -910,6 +926,8 @@ def ocr_variants(img, box, *, screen=None, region=None, deadline=None, max_worke
             yield from script_readings(language)
     if hint:
         yield (f"body{mode}", preferred)
+        if include_chinese and (deadline is None or time.monotonic() < deadline):
+            yield ('body_zh', _read_script(_enlarge(gray, 3), mode, 'chi_sim', deadline=deadline))
         return
     jobs = _fallback_jobs(gray, multiline=body.line_count > 1,
                           short=body.line_count == 1 and body.glyph_count <= 3)
@@ -988,10 +1006,10 @@ def _read_fallback(image, config, *, deadline=None, resident=False):
         return (_read_ocr(image, config) if deadline is None else _read_ocr(image, config, timeout=timeout))
 
 
-def source_evidence(img, body, expected, *, scale=1.0, captured_at=None, origin=(0, 0), deadline=None):
+def source_evidence(img, body, expected, *, scale=1.0, captured_at=None, origin=(0, 0), deadline=None,
+                    retain_png=True):
     with measure_stage('source'):
-        evidence = (_read_source_evidence(img, body, expected, scale=scale) if deadline is None else
-                    _read_source_evidence(img, body, expected, scale=scale, deadline=deadline))
+        evidence = _read_source_evidence(img, body, expected, scale=scale, deadline=deadline, retain_png=retain_png)
     _DIAGNOSTICS.count(evidence.reason or 'source_verified')
     if evidence.reason == 'source_uncertain':
         _DIAGNOSTICS.count('source_low_confidence' if comparable(evidence.reading) else 'source_empty')
@@ -1032,7 +1050,7 @@ def _source_single_line(gray, line_count, *, word_gap=False):
                               cv2.BORDER_CONSTANT, value=255)
 
 
-def _read_source_evidence(img, body, expected, *, scale, deadline=None):
+def _read_source_evidence(img, body, expected, *, scale, deadline=None, retain_png=True):
     """Read the same source body with a CJK-capable model before paid admission.
 
     Use argv/stdin instead of a config string: quoted Windows paths and temporary
@@ -1050,15 +1068,16 @@ def _read_source_evidence(img, body, expected, *, scale, deadline=None):
         if not body.accepted:
             return SourceEvidence(False, 'source_no_body')
         crop = padded_text(img, body, scale=scale)
-        ok, encoded = cv2.imencode('.png', crop)
-        if not ok:
-            return SourceEvidence(False, 'source_image_failed')
-        png = encoded.tobytes()
+        if retain_png:
+            ok, encoded = cv2.imencode('.png', crop)
+            if not ok:
+                return SourceEvidence(False, 'source_image_failed')
+            png = encoded.tobytes()
         model_dir = Path(__file__).resolve().parent / 'models'
         if any(not (model_dir / (name + '.traineddata')).is_file() for name in source_model.split('+')):
             return SourceEvidence(False, 'source_model_missing', png=png)
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-        factor = 4 if language == 'kor' or source_model.startswith('jpn_quality+') else 3
+        factor = 4 if language == 'kor' or (body.line_count > 1 and source_model.startswith('jpn_quality+')) else 3
         def read_pixels(pixels, mode=None, *, english_first=False, standard_japanese=False):
             remaining = OCR_TIMEOUT if deadline is None else max(.001,min(OCR_TIMEOUT,deadline-time.monotonic()))
             mode = mode if mode is not None else 6 if body.line_count > 1 else 7

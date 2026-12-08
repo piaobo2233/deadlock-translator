@@ -60,17 +60,14 @@ class GameResources:
         def inspect():
             from app.runtime.diagnostics import record
             from app.translation.terms import exact_terms
-            from app.translation.terms import records
             started = time.perf_counter()
             record(self.app.root_dir, 'resources', 'started', code='inspect')
             bundle, message = service.inspect(self.app.root_dir, background=True)
-            terms = exact_terms(root=self.app.root_dir)
-            if bundle and not terms:
-                message += ' 请重启助手后使用官方术语。'
+            rows = bundle['terms']['terms'] if bundle else ()
             checked = service.inspected_stamp(self.app.root_dir) or service.inspection_stamp(self.app.root_dir)
             record(self.app.root_dir, 'resources', 'ready' if bundle else 'blocked', code='inspect',
                    elapsed_ms=(time.perf_counter()-started)*1000)
-            return message, terms, checked, records(root=self.app.root_dir)
+            return message, exact_terms(rows=rows), checked, rows
         self.work(inspect)
 
     def _set_terms(self, terms, records=()):
@@ -114,6 +111,7 @@ class GameResources:
         self.message = '正在读取本机游戏资料，窗口仍可继续使用…'
         def operation():
             from app.runtime.diagnostics import record
+            from app.translation.terms import exact_terms
             record(self.app.root_dir, 'resources', 'started', code='prepare')
             # Freeze the process activation before replacing the on-disk cache.
             service.catalogue('terms', self.app.root_dir)
@@ -123,9 +121,11 @@ class GameResources:
                 return ('未找到游戏，请点击「选择游戏文件夹」，选择 Steam 中的 Deadlock 目录。',
                         {}, service.inspection_stamp(self.app.root_dir))
             bundle = service.prepare(self.app.root_dir, directory)
+            rows = bundle['terms']['terms']
             record(self.app.root_dir, 'resources', 'completed', code='prepare')
             return ('游戏资料已保存（游戏版本 ' + bundle['snapshot']['build_id'] + '）。'
-                    '请重启助手后使用；个人词库与记忆未改动。', {}, service.inspection_stamp(self.app.root_dir))
+                    f'内置参考已载入 {len(rows)} 条官方术语，重启助手后用于对局翻译。',
+                    exact_terms(rows=rows), service.inspection_stamp(self.app.root_dir), rows)
         self.work(operation)
 
     def choose(self):
