@@ -427,17 +427,21 @@ class Dictionary:
         app._dictionary_state = self.state
         self.rows = []
         self.selected = None
+        self.editing = False
 
         th = self.th
         parent = module(parent, th, '词库')
-        head = heading(parent, th, '游戏术语', '')
-        self.resource_status = text(head, th, '', small=True, muted=True, wraplength=700)
+        head = heading(parent, th, '游戏术语')
+        text(head, th, '为支持提示词的 AI 翻译提供名称和别名。', small=True, muted=True).pack(
+            anchor='w', pady=(5, 3))
+        self.resource_status = text(head, th, '', small=True, muted=True, wraplength=700, justify='left')
         self.resource_status.pack(fill='x', pady=(0, 10))
         self.resource_status.bind('<Configure>',
             lambda event: self.resource_status.configure(wraplength=max(180, event.width)))
         actions = panel(parent, th)
         actions.pack(fill='x')
-        th.button(actions, '＋ 新增术语', self.edit_term, kind='primary').pack(side='left')
+        self.add_button = th.button(actions, '＋ 新增术语', self.edit_term, kind='primary')
+        self.add_button.pack(side='left')
         fold(parent, app, '匹配预览', self.build_match_preview)
         th.hairline(parent, pady=(0, 16))
         grid = panel(parent, th)
@@ -449,16 +453,19 @@ class Dictionary:
         details = panel(grid, th)
         details.grid(row=0, column=1, sticky='new')
         left._hover_module = details._hover_module = True
-        th.label(details, '条目详情', font=th.display_font(11)).pack(anchor='w', padx=19, pady=10)
+        self.editor_title = th.label(details, '条目详情', font=th.display_font(11))
+        self.editor_title.pack(anchor='w', padx=16, pady=10)
         th.hairline(details)
-        self.editor = panel(details, th, padx=19, pady=6)
+        self.editor = panel(details, th, padx=16, pady=8)
         self.editor.pack(fill='both', expand=True)
 
         self.keyword = th.tk.StringVar()
         border, search = th.entry(left, self.keyword, width=20)
         border.pack(fill='x', pady=(0, 12))
+        self.search = search
+        search.configure(disabledbackground=C['soft'], disabledforeground=C['muted'])
         search.bind('<KeyRelease>', self.refresh)
-        placeholder(search, self.keyword, th, '搜索原文、译文或别名')
+        placeholder(search, self.keyword, th, '搜索英文名、中文名或别名')
         self.list = EntryCards(left, th, self.select)
         self.count = text(left, th, '', small=True, muted=True)
         self.count.pack(anchor='w', pady=(10, 0))
@@ -486,97 +493,181 @@ class Dictionary:
         self.custom = read_custom_terms(self.app.root_dir)
         rows = list(glossary_reference_groups(self.resources.records, custom=self.custom))
         self.term_rows = {row['key']: row for row in rows}
-        self.resource_status.configure(text='自定义术语会用于 AI 翻译提示。' + self.resources.message)
+        if self.resources.records:
+            status = f'已载入 {len(self.resources.records)} 条本机官方术语。'
+        elif self.resources.busy:
+            status = '本机官方术语校验中。'
+        else:
+            status = '未载入本机官方术语，可在「设置 → 游戏资料」准备。'
+        self.resource_status.configure(text=status)
         keyword = self.keyword.get().strip().casefold()
         self.rows = [row for row in rows if not keyword or keyword in ' '.join(
             str(row.get(key, '')) for key in ('original', 'translation', 'aliases')).casefold()]
         for row in self.rows:
-            row['source_label'] = SOURCE_NAMES[row['source']]
+            row['source_label'] = ('已修改' if row['source'] == 'custom' and self.has_reference(row)
+                                   else SOURCE_NAMES[row['source']])
         key = self.state['selected']
         self.list.set_rows(self.rows, key, 'reference')
         self.count.configure(text=f'显示 {len(self.rows)} / 共 {len(rows)} 条')
-        self.select(key)
+        if not self.editing:
+            self.select(key)
+
+    def has_reference(self, row):
+        return bool(row['official_name'] or self.custom.get(row['key'], {}).get('reference'))
+
+    def clear_editor(self, title):
+        self.editor_title.configure(text=title)
+        for child in self.editor.winfo_children():
+            child.destroy()
 
     def select(self, key):
+        if self.editing:
+            self.list.set_rows(self.rows, self.state['selected'], 'reference')
+            self.edit_note.configure(text='请先保存或取消当前修改。', fg=C['warn'])
+            return
         row = next((row for row in self.rows if row['key'] == key), None)
         self.state['selected'] = row['key'] if row else None
         if row == self.selected and self.editor.winfo_children():
             return
         self.selected = row
-        for child in self.editor.winfo_children():
-            child.destroy()
+        self.clear_editor('条目详情')
         th = self.th
         if row is None:
-            text(self.editor, th, '从左侧选择词条', small=True, muted=True).pack(pady=45)
+            text(self.editor, th, '从左侧选择术语查看或修改。', small=True, muted=True).pack(
+                anchor='w', pady=(8, 4))
+            text(self.editor, th, '要添加新词，请点击「新增术语」。', small=True, muted=True).pack(anchor='w')
             return
+        actions = panel(self.editor, th)
+        actions.pack(fill='x', pady=(0, 12))
+        th.button(actions, '编辑术语', lambda: self.edit_term(row)).pack(side='left')
+        if row['source'] == 'custom':
+            reference = self.has_reference(row)
+            label = '恢复默认' if reference else '删除术语'
+            th.link(actions, label, lambda: self.remove_term(row),
+                    fg=None if reference else C['err']).pack(side='left', padx=(8, 0))
         text(self.editor, th, '英文名', small=True, muted=True).pack(anchor='w')
         th.label(self.editor, row['original'], font=th.font, justify='left', wraplength=360).pack(
             fill='x', padx=12, pady=6)
         text(self.editor, th, row['source_label'], small=True, muted=True).pack(anchor='w', pady=(0, 4))
-        if row.get('aliases'):
-            text(self.editor, th, '别名 · ' + ' / '.join(row['aliases']), small=True,
-                 muted=True, wraplength=340).pack(anchor='w')
-        label = '术语参考' if row['source'] == 'community' else '中文译文'
+        if row.get('aliases') and row['source'] != 'community':
+            aliases = text(self.editor, th, '别名  ' + '、'.join(row['aliases']), small=True, muted=True,
+                           wraplength=340, justify='left')
+            aliases.pack(fill='x', pady=(0, 6))
+            aliases.bind('<Configure>', lambda event: aliases.configure(wraplength=max(120, event.width - 4)))
+        label = '常见叫法' if row['source'] == 'community' else '中文名'
         text(self.editor, th, label, small=True, muted=True).pack(anchor='w', pady=(0, 6))
         self.draft = th.tk.Text(self.editor, height=3, width=20, font=th.font, wrap='word',
                                 bg=C['soft'], fg=C['fg'], relief='flat', padx=10, pady=8)
         self.draft.insert('1.0', row['translation'])
         self.draft.configure(state='disabled')
         self.draft.pack(fill='x', pady=(0, 10))
-        th.link(self.editor, '编辑术语', lambda: self.edit_term(row)).pack(anchor='w')
 
     def edit_term(self, row=None):
         import re
         from app.translation.custom_terms import save_custom_term
 
+        self.editing = True
+        self.add_button.configure(state='disabled')
+        self.search.configure(state='disabled')
+        self.clear_editor('编辑术语' if row else '新增术语')
         th = self.th
-        root = self.app.root
-        dialog = th.tk.Toplevel(root)
-        dialog.title('编辑游戏术语' if row else '新增游戏术语')
-        dialog.transient(root)
-        body = panel(dialog, th, padx=18, pady=14)
-        body.pack(fill='both', expand=True)
+        body = self.editor
+        actions = panel(body, th)
+        actions.pack(fill='x', pady=(0, 10))
+        reference = row is not None and self.has_reference(row)
         current = self.custom.get(row['key'], {}) if row else {}
-        english = th.tk.StringVar(value=row['original'] if row else '')
-        chinese = th.tk.StringVar(value=row['translation'] if row and row['source'] != 'community' else '')
-        aliases = th.tk.StringVar(value='，'.join(current.get('aliases', ())))
+        english = th.tk.StringVar(body, value=row['original'] if row else '')
+        chinese = th.tk.StringVar(body, value=row['translation'] if row and row['source'] != 'community' else '')
+        aliases = th.tk.StringVar(body, value='，'.join(current.get('aliases', ())))
         fields = []
-        for label, value in (('英文名', english), ('中文名', chinese), ('别名（可选，用逗号分隔）', aliases)):
+        for label, value in (('英文名（必填）', english), ('中文名（必填）', chinese), ('别名（选填）', aliases)):
             text(body, th, label, small=True).pack(anchor='w', pady=(0, 4))
-            border, entry = th.entry(body, value, width=34)
-            border.pack(fill='x', pady=(0, 10))
+            border, entry = th.entry(body, value, width=23)
+            border.pack(fill='x', pady=(0, 9))
             fields.append(entry)
-        note = text(body, th, '', small=True, wraplength=370)
-        note.pack(fill='x')
+        hint = '多个别名用逗号分隔，例如「老七，放电哥」。'
+        if reference:
+            hint += '原有叫法仍可匹配。'
+        help_label = text(body, th, hint, small=True, muted=True, wraplength=295, justify='left')
+        self.edit_note = text(body, th, '', small=True, wraplength=295, justify='left')
+        for label in (help_label, self.edit_note):
+            label.pack(fill='x', pady=(0, 6))
+            label.bind('<Configure>', lambda event: event.widget.configure(wraplength=max(120, event.width - 4)))
 
         def save(_event=None):
-            name = english.get().strip().casefold()
+            name = english.get().strip()
+            for value, message, field in ((name, '请填写英文名。', fields[0]),
+                                           (chinese.get().strip(), '请填写中文名。', fields[1])):
+                if not value:
+                    self.edit_note.configure(text=message, fg=C['err'])
+                    field.focus_set()
+                    return 'break'
             key = row['key'] if row else None
-            if any(item['key'] != key and name in (item['key'], item['original'].casefold())
+            lookup = name.casefold()
+            if any(item['key'] != key and lookup in {item['key'], item['original'].casefold()}
                    for item in self.term_rows.values()):
-                note.configure(text='同名术语已存在，请选择该条编辑。', fg=C['err'])
-                return
+                self.edit_note.configure(text='同名术语已存在，请取消后搜索该词条并编辑。', fg=C['err'])
+                fields[0].focus_set()
+                return 'break'
             try:
                 names = [alias.strip() for alias in re.split(r'[,，、]', aliases.get()) if alias.strip()]
-                key = save_custom_term(self.app.root_dir, key, english.get(), chinese.get(), names)
+                key = save_custom_term(self.app.root_dir, key, name, chinese.get(), names, reference=reference)
             except (OSError, ValueError, TimeoutError) as exc:
-                note.configure(text=str(exc), fg=C['err'])
-                return
+                self.edit_note.configure(text=str(exc), fg=C['err'])
+                return 'break'
+            self.finish_edit(key)
+            self.app.set_status('术语已保存，后续 AI 翻译可使用。', C['ok'], page='dictionary')
+            return 'break'
+
+        th.button(actions, '保存术语', save, kind='primary').pack(side='left')
+        th.link(actions, '取消', lambda: self.finish_edit(self.state['selected'])).pack(
+            side='left', padx=(8, 0))
+        for entry in fields:
+            entry.bind('<Return>', save)
+            entry.bind('<Escape>', lambda _event: self.finish_edit(self.state['selected']))
+        self.app.refresh_layout()
+        self.app.workspace.reveal(self.editor_title)
+        fields[0].focus_set()
+
+    def finish_edit(self, key):
+        self.editing = False
+        self.add_button.configure(state='normal')
+        self.search.configure(state='normal')
+        self.clear_editor('条目详情')
+        self.refresh_selection(key)
+        self.app.refresh_layout()
+
+    def refresh_selection(self, key):
+        self.state['selected'] = key
+        self.refresh()
+        if key not in self.term_rows:
+            return
+        if self.selected is None:
             self.keyword.set('')
             self.state['selected'] = key
             self.refresh()
-            self.list.reveal(key)
-            dialog.destroy()
-            self.app.set_status('游戏术语已保存，将用于后续 AI 翻译请求', C['ok'])
+        self.list.reveal(key)
 
-        actions = panel(body, th)
-        actions.pack(fill='x', pady=(6, 0))
-        th.button(actions, '保存术语', save, kind='primary').pack(side='left')
-        th.link(actions, '取消', dialog.destroy).pack(side='left', padx=8)
-        dialog.bind('<Return>', save)
-        dialog.bind('<Escape>', lambda _event: dialog.destroy())
-        dialog.grab_set()
-        fields[0].focus_set()
+    def remove_term(self, row):
+        from tkinter import messagebox
+        from app.translation.custom_terms import remove_custom_term
+
+        reference = self.has_reference(row)
+        action = '恢复默认' if reference else '删除术语'
+        name = row['original']
+        question = (f'将「{name}」恢复默认？\n你修改的名称和别名会被移除。' if reference else
+                    f'删除「{name}」？\n这条术语和别名将从自定义词库中移除。')
+        if not messagebox.askyesno(action, question,
+                                   icon='warning', default='no', parent=self.app.root):
+            return
+        key = row['key']
+        try:
+            remove_custom_term(self.app.root_dir, key)
+        except (OSError, ValueError, TimeoutError) as exc:
+            self.app.set_status(str(exc), C['err'], page='dictionary')
+            return
+        self.refresh_selection(key if reference else None)
+        self.app.set_status('已恢复默认术语。' if reference else '已删除自定义术语。', C['ok'], page='dictionary')
 
     def build_match_preview(self, parent):
         from gui import pages as p

@@ -297,13 +297,17 @@ def build_region_tools(parent,app):
     def show(crop,note):
         from PIL import ImageTk
         win=th.tk.Toplevel(parent);win.title('识别测试 · 只读')
+        win.configure(bg=C['bg'])
         win.geometry(f'{min(880,win.winfo_screenwidth()-60)}x{min(560,win.winfo_screenheight()-80)}')
         preview['window']=win
         win.bind('<Destroy>',lambda event:preview.clear() if event.widget is win else None,add='+')
         shown=crop.copy();shown.thumbnail((800,300))
         preview['photo']=ImageTk.PhotoImage(shown,master=win)
-        label=th.tk.Label(win,image=preview['photo']);label.pack(fill='both',expand=True)
-        raw=th.tk.Text(win,height=8,wrap='word',font=th.font);raw.pack(fill='x')
+        label=th.tk.Label(win,image=preview['photo'],bg=C['bg'])
+        label.pack(fill='both',expand=True)
+        raw=th.tk.Text(win,height=8,wrap='word',font=th.font,bg=C['soft'],fg=C['fg'],
+                       relief='flat',padx=12,pady=8)
+        raw.pack(fill='x')
         raw.insert('1.0',f'实际裁图 {crop.width} × {crop.height} 像素\n{note}');raw.configure(state='disabled')
         preview['raw']=raw
     def poll():

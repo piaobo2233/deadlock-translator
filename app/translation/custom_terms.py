@@ -50,7 +50,10 @@ def _read(path):
     for key, row in entries.items():
         if not isinstance(row, dict):
             raise ValueError('自定义游戏术语文件格式不正确。')
-        result[_term(key).casefold()] = _entry(row.get('english'), row.get('chinese'), row.get('aliases'))
+        item = _entry(row.get('english'), row.get('chinese'), row.get('aliases'))
+        if row.get('reference') is True:
+            item['reference'] = True
+        result[_term(key).casefold()] = item
     return result
 
 
@@ -68,16 +71,22 @@ def read_custom_terms(root=None):
         return {}
 
 
-def save_custom_term(root, key, english, chinese, aliases):
+def _write(path, entries):
+    if not store.atomic_write_json(str(path), dict(version=1, entries=entries)):
+        raise OSError('自定义游戏术语保存失败。')
+
+
+def save_custom_term(root, key, english, chinese, aliases, *, reference=False):
     row = _entry(english, chinese, aliases)
     path = _path(root)
-    new_key = row['english'].casefold()
     with config_lock(str(path)):
         try:
             entries = _read(path)
         except FileNotFoundError:
             entries = {}
-        if key is None and new_key in entries:
+        reference = key is not None and (reference or entries.get(key, {}).get('reference', False))
+        new_key = key if reference else row['english'].casefold()
+        if new_key != key and new_key in entries:
             raise ValueError('同名术语已存在，请选择该条修改。')
         names = {name.casefold() for name in (row['english'], row['chinese'], *row['aliases'])}
         for other, item in entries.items():
@@ -87,8 +96,23 @@ def save_custom_term(root, key, english, chinese, aliases):
                                         (item['english'], item['chinese'], *item['aliases']))
             if shared:
                 raise ValueError('名称或别名已用于其他自定义术语：' + '、'.join(sorted(shared)))
-        key = key if key is not None else new_key
-        entries[key] = row
-        if not store.atomic_write_json(str(path), dict(version=1, entries=entries)):
-            raise OSError('自定义游戏术语保存失败。')
-    return key
+        if reference:
+            row['reference'] = True
+        if key != new_key:
+            entries.pop(key, None)
+        entries[new_key] = row
+        _write(path, entries)
+    return new_key
+
+
+def remove_custom_term(root, key):
+    path = _path(root)
+    with config_lock(str(path)):
+        try:
+            entries = _read(path)
+        except FileNotFoundError:
+            entries = {}
+        if key not in entries:
+            raise ValueError('这条自定义术语已不存在。')
+        del entries[key]
+        _write(path, entries)

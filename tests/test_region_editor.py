@@ -47,6 +47,24 @@ class RegionEditorTests(unittest.TestCase):
         self.app.game_settings['editor'][0]=editor
         self.app.root.update();return editor
 
+    def test_recognition_preview_uses_readable_theme_colors(self):
+        from gui.theme import COLORS
+
+        controls = self.app.game_settings
+        with patch('gui.region.CAPTURE_DELAY_MS', 1), patch(
+                'gui.region.capture_game_frame', return_value=Image.new('RGB', (640, 480), '#403025')), patch(
+                'gui.game_settings.diagnostic_read', return_value=(Image.new('RGB', (400, 160)), '模拟诊断')):
+            controls['begin']('test')
+            self.wait(lambda: controls['state']['busy'])
+        preview = self.app.region_test['preview']
+        self.assertTrue(preview['window'].winfo_viewable())
+        self.assertEqual(preview['window'].cget('bg'), COLORS['bg'])
+        image = next(widget for widget in preview['window'].winfo_children() if widget.winfo_class() == 'Label')
+        self.assertEqual(image.cget('bg'), COLORS['bg'])
+        self.assertEqual(preview['raw'].cget('bg'), COLORS['soft'])
+        self.assertEqual(preview['raw'].cget('fg'), COLORS['fg'])
+        self.assertIn('模拟诊断', preview['raw'].get('1.0', 'end'))
+
     def test_capture_restores_visible_editor_and_releases_input_on_cancel(self):
         controls = self.app.game_settings
         self.app.root.geometry('1100x800+20+20')

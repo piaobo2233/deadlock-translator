@@ -19,40 +19,113 @@ import gui.pages
 
 
 class WorkspaceTests(unittest.TestCase):
-    def test_dictionary_adds_and_edits_game_terms_without_a_phrase_tab(self):
+    def term_fields(self, dictionary):
+        return [widget for border in dictionary.editor.winfo_children() for widget in border.winfo_children()
+                if widget.winfo_class() in {'Entry', 'TEntry'}]
+
+    def test_dictionary_adds_edits_and_deletes_game_terms_without_a_phrase_tab(self):
         from app.translation.custom_terms import read_custom_terms
+        from app.translation.terms import matching_terms
+        from gui.theme import COLORS
 
         d = self.dictionary()
         self.assertIn('seven', {row['key'] for row in d.rows})
         self.assertNotIn('afk', {row['key'] for row in d.rows})
 
-        def fields():
-            dialog = next(child for child in self.app.root.winfo_children()
-                          if child.winfo_class() == 'Toplevel')
-            def walk(widget):
-                for child in widget.winfo_children():
-                    yield child
-                    yield from walk(child)
-            entries = [widget for widget in walk(dialog) if widget.winfo_class() in {'Entry', 'TEntry'}]
-            return dialog, entries
-
         self.button('＋ 新增术语').invoke()
-        dialog, entries = fields()
+        self.app.root.update()
+        self.assertEqual(d.editor_title.cget('text'), '新增术语')
+        self.assertFalse(any(child.winfo_class() == 'Toplevel' for child in self.app.root.winfo_children()))
+        label = next(widget for widget in d.editor.winfo_children()
+                     if widget.winfo_class() == 'Label' and widget.cget('text') == '英文名（必填）')
+        self.assertEqual(label.cget('bg'), d.editor.cget('bg'))
+        self.assertEqual(label.cget('fg'), COLORS['fg'])
+        self.assertIn(label.cget('bg'), (COLORS['bg'], COLORS['module_hover']))
+        self.assertEqual(d.search.cget('disabledbackground'), COLORS['soft'])
+        save = self.button('保存术语')
+        self.assertLessEqual(save.winfo_rooty() + save.winfo_height(),
+                             self.app.canvas.winfo_rooty() + self.app.canvas.winfo_height())
+        self.button('保存术语').invoke()
+        self.assertIn('请填写英文名', d.edit_note.cget('text'))
+
+        entries = self.term_fields(d)
+        self.assertEqual(len(entries), 3)
+        entries[0].insert(0, 'Seven')
+        entries[1].insert(0, '柒')
+        self.button('保存术语').invoke()
+        self.assertIn('同名术语已存在', d.edit_note.cget('text'))
+        self.assertFalse(read_custom_terms(self.root))
         for entry, value in zip(entries, ('Glass Cannon', '玻璃火炮', '玻璃炮')):
+            entry.delete(0, 'end')
             entry.insert(0, value)
-        self.button('保存术语', dialog).invoke()
+        self.choose(d, 'seven')
+        self.assertEqual(entries[0].get(), 'Glass Cannon')
+        self.assertTrue(d.editing)
+        self.button('保存术语').invoke()
         self.assertEqual(d.selected['key'], 'glass cannon')
         self.assertEqual(d.selected['source'], 'custom')
+
         self.button('编辑术语').invoke()
-        dialog, entries = fields()
+        entries = self.term_fields(d)
+        entries[0].delete(0, 'end')
+        entries[0].insert(0, 'Glass Carbine')
         entries[1].delete(0, 'end')
         entries[1].insert(0, '玻璃大炮')
-        self.button('保存术语', dialog).invoke()
-        self.assertEqual(read_custom_terms(self.root)['glass cannon']['chinese'], '玻璃大炮')
+        self.button('保存术语').invoke()
+        custom = read_custom_terms(self.root)
+        self.assertNotIn('glass cannon', custom)
+        self.assertEqual(custom['glass carbine']['chinese'], '玻璃大炮')
+        self.assertIn(('玻璃炮', 'Glass Carbine（玻璃大炮）'),
+                      matching_terms('对面有玻璃炮', official_records=[], custom=custom))
         d.keyword.set('玻璃炮')
         d.refresh()
-        self.assertEqual([row['key'] for row in d.rows], ['glass cannon'])
+        self.assertEqual([row['key'] for row in d.rows], ['glass carbine'])
+
+        with patch('tkinter.messagebox.askyesno', return_value=False):
+            self.button('删除术语').invoke()
+        self.assertEqual(read_custom_terms(self.root), custom)
+        with patch('tkinter.messagebox.askyesno', return_value=True):
+            self.button('删除术语').invoke()
+        custom = read_custom_terms(self.root)
+        self.assertFalse(matching_terms('对面有玻璃炮', official_records=[], custom=custom))
+        self.assertEqual(d.rows, [])
         self.assertFalse(Path(self.glossary).exists())
+
+    def test_dictionary_restores_reference_with_its_inherited_aliases(self):
+        from app.translation.custom_terms import read_custom_terms
+        from app.translation.terms import matching_terms
+
+        d = self.dictionary()
+        self.choose(d, 'seven')
+        self.assertEqual(d.selected['source'], 'community')
+        self.button('编辑术语').invoke()
+        english, chinese, aliases = self.term_fields(d)
+        english.delete(0, 'end')
+        english.insert(0, 'Seven Test')
+        chinese.insert(0, '测试柒')
+        aliases.insert(0, '放电哥')
+        self.button('取消').invoke()
+        self.assertEqual(d.selected['original'], 'Seven')
+        self.assertFalse(read_custom_terms(self.root))
+
+        self.button('编辑术语').invoke()
+        english, chinese, aliases = self.term_fields(d)
+        english.delete(0, 'end')
+        english.insert(0, 'Seven Test')
+        chinese.insert(0, '测试柒')
+        aliases.insert(0, '放电哥')
+        self.button('保存术语').invoke()
+        custom = read_custom_terms(self.root)
+        self.assertTrue(custom['seven']['reference'])
+        self.assertEqual(d.selected['source_label'], '已修改')
+        self.assertIn(('老七', 'Seven Test（测试柒）'),
+                      matching_terms('对面有老七', official_records=[], custom=custom))
+        with patch('tkinter.messagebox.askyesno', return_value=True):
+            self.button('恢复默认').invoke()
+        self.assertEqual(d.selected['original'], 'Seven')
+        self.assertEqual(d.selected['source'], 'community')
+        self.assertIn('老七', d.selected['aliases'])
+        self.assertFalse(read_custom_terms(self.root))
 
     def test_local_match_preview_uses_custom_terms(self):
         config = store.read_json(self.config)
@@ -91,6 +164,8 @@ class WorkspaceTests(unittest.TestCase):
         self.pending=store.data_path(self.root,'pending.json')
         store.atomic_write_json(self.config,dict(api_key='fixture-key',model='legacy-model',endpoint='https://custom.invalid/v1',builtins_enabled=False,unknown={'keep':1}))
         self.running=patch.object(desktop,'translator_is_running',return_value=False);self.running.start();self.addCleanup(self.running.stop)
+        updates = patch('app.platform.updates.fetch_cached', return_value=None)
+        updates.start(); self.addCleanup(updates.stop)
         self.app=App(str(self.root),size='1210x850');self.errors=[]
         self.app.root.report_callback_exception=lambda *args:self.errors.append(str(args))
         def close():
