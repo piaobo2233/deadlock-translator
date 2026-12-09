@@ -335,7 +335,7 @@ class QualityIterationTests(unittest.TestCase):
         self.assertIn('七爷', groups['seven']['aliases'])
         self.assertEqual(groups['seven']['source'], 'official')
         self.assertNotIn('not rdy', groups)
-        self.assertEqual(len(matching_terms('集火口袋，我的口袋空了', official_records=catalogue)), 1)
+        self.assertIn(('Pocket', '口袋'), matching_terms('集火口袋，我的口袋空了', official_records=catalogue))
         self.assertFalse(matching_terms('我的口袋空了', official_records=catalogue))
         self.assertFalse(matching_terms('等 seven seconds', official_records=catalogue))
         self.assertTrue(matching_terms('对面有老七，买个天锤', official_records=catalogue))
@@ -375,6 +375,30 @@ class QualityIterationTests(unittest.TestCase):
         self.assertIn('狼女', community['wolf girl']['aliases'])
         self.assertEqual(community['wolf girl']['official_name'], 'Silver')
         self.assertTrue(all(is_reference(row) for row in community.values()))
+
+    def test_expanded_terms_apply_as_names_and_tactical_hints(self):
+        from app.translation.builtins import offline_phrase
+        from app.translation.terms import glossary_reference_groups, matching_terms, protect_terms
+
+        installed = [dict(english='MidBoss', chinese='中区头目', category='地图与目标'),
+                     dict(english='Walker', chinese='机甲', category='地图与目标'),
+                     dict(english='Club', chinese='梅花', category='技能', skill_context=True)]
+        _, names, _ = protect_terms('defend the Walker and wait for them at Midboss', 'zh-Hans', official_records=installed)
+        self.assertEqual(list(names.values()), ['机甲', '中区头目'])
+        self.assertFalse(matching_terms('the club is crowded', official_records=installed))
+        self.assertFalse(matching_terms('公园里有几株梅花', official_records=installed))
+        self.assertIn(('Club', '梅花'), matching_terms('cast Club', official_records=installed))
+        self.assertIn(('Club', '梅花'), matching_terms('记得放梅花', official_records=installed))
+        text = 'gank their lane, then peel for our carry near our power spike'
+        translated = matching_terms(text, official_records=installed)
+        self.assertEqual({pair[0] for pair in translated}, {'gank', 'peel for', 'power spike'})
+        self.assertFalse(offline_phrase('gank'))
+        groups = list(glossary_reference_groups(installed, custom={
+            'mid boss': dict(english='MidBoss', chinese='中区头目', aliases=['中立大怪'])}))
+        midboss = [row for row in groups if row['key'] == 'mid boss']
+        self.assertEqual(len(midboss), 1)
+        self.assertEqual(midboss[0]['cat'], '地图与目标')
+        self.assertIn('中立大怪', midboss[0]['aliases'])
 
     def test_verified_receiving_keeps_originals_and_requests_only_needed_directions(self):
         from app.runtime.events import RuntimeHealth

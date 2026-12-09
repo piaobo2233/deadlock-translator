@@ -11,6 +11,7 @@ import sys
 from app.paths import application_root
 from app.storage import store
 from .catalogues import build, file_stamp, snapshot
+from .localization import TERM_VERSION, extract
 
 _prepare_lock = threading.Lock()
 _inspection_lock = threading.Lock()
@@ -60,11 +61,19 @@ def validate(bundle):
             or any(not isinstance(row, dict) or not isinstance(row.get('chinese'), str)
                    or not row['chinese'] for row in quick['messages'])):
         raise ValueError('游戏资料不完整，请重新准备。')
-    current, _ = snapshot(game_directory(bundle['game_dir']))
+    directory = game_directory(bundle['game_dir'])
+    current, _ = snapshot(directory)
     if current != bundle['snapshot']:
         raise ValueError('游戏版本或源文件已变化，旧资料已停用，请重新准备。')
     if quick['build_id'] != current['build_id'] or bundle['terms']['build'].get('build_id') != current['build_id']:
         raise ValueError('两份游戏资料版本不一致，请重新准备。')
+    if bundle['terms'].get('version') != TERM_VERSION:
+        # Reuse validated game files on upgrades without writing over the old cache.
+        upgraded = extract(directory / 'resource/localization')
+        if (not upgraded['terms'] or upgraded['build'] != bundle['terms']['build']
+                or upgraded['sources'] != bundle['terms']['sources']):
+            raise ValueError('更新术语时游戏文件发生变化，请重新准备。')
+        bundle = {**bundle, 'terms': upgraded}
     return bundle
 
 

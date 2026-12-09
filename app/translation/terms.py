@@ -8,7 +8,14 @@ from app.recognition.languages import contains_han
 
 # These names also have ordinary meanings. Let sentence context decide.
 AMBIGUOUS=frozenset(('seven','lash','mirage','warden','grey','ivy','inferno','haze','paradox','pocket','dynamo','vindicta'))
+TERM_CATEGORIES = ('英雄', '装备', '技能', '地图与目标', '社区口语', '自定义')
+_CATEGORY_RANK = {name: index for index, name in enumerate(TERM_CATEGORIES)}
 _WORD = re.compile(r'[a-z0-9_]+')
+
+
+def _term_key(name):
+    key = name.casefold()
+    return 'mid boss' if key == 'midboss' else key
 def records(root=None):
     try:
         rows = (catalogue('terms') if root is None else catalogue('terms', root))['terms']
@@ -33,7 +40,7 @@ records.cache_clear = _clear
 
 def exact_terms(root=None, *, rows=None):
     return {row['english'].casefold():row['chinese'] for row in (records(root) if rows is None else rows)
-            if row['english'].casefold() not in AMBIGUOUS and len(row['english'])>2}
+            if not row.get('skill_context') and row['english'].casefold() not in AMBIGUOUS and len(row['english'])>2}
 
 
 def community_references():
@@ -48,14 +55,17 @@ def glossary_reference_groups(official_records, *, custom=None):
     groups = {}
     for entry in official_records:
         canonical = entry['english']
-        groups[canonical.casefold()] = dict(
-            key=canonical.casefold(), original=canonical, official_name=canonical,
+        category = entry.get('category') or '自定义'
+        key = _term_key(canonical)
+        groups[key] = dict(
+            key=key, original=canonical, official_name=canonical,
             translation=entry['chinese'], source='official',
-            cat=entry.get('category', ''), aliases=[])
+            cat='装备' if category == '物品' else category, aliases=[])
     for entry in community_references():
         canonical = entry['canonical']
-        group = groups.setdefault(canonical.casefold(), dict(
-            key=canonical.casefold(), original=canonical, official_name=canonical,
+        key = _term_key(canonical)
+        group = groups.setdefault(key, dict(
+            key=key, original=canonical, official_name=canonical,
             translation='', source='community', cat='社区口语', aliases=[]))
         group['aliases'].extend(name for name in entry['aliases']
                                 if name and name.casefold() != canonical.casefold()
@@ -65,10 +75,10 @@ def glossary_reference_groups(official_records, *, custom=None):
         aliases = dict.fromkeys([*group.get('aliases', ()), group.get('original'), group.get('translation'),
                                  *row['aliases']])
         groups[key] = dict(key=key, original=row['english'], official_name=group.get('official_name', ''),
-                           translation=row['chinese'], source='custom', cat=group.get('cat', ''),
+                           translation=row['chinese'], source='custom', cat=group.get('cat', '自定义'),
                            aliases=[name for name in aliases if name and name not in (row['english'], row['chinese'])])
-    for key in sorted(groups):
-        group = groups[key]
+    for group in sorted(groups.values(), key=lambda row: (
+            _CATEGORY_RANK.get(row['cat'], len(TERM_CATEGORIES)), row['original'].casefold())):
         if not group['translation']:
             group['translation'] = ' / '.join(group['aliases'])
         yield group
@@ -86,19 +96,19 @@ def _latin_spans(name, sentence):
 @lru_cache(maxsize=4)
 def _index(pairs):
     by_word, by_prefix = defaultdict(list), defaultdict(list)
-    for english, chinese in pairs:
+    for english, chinese, skill_context in pairs:
         word = _WORD.search(english.casefold())
         if word:
-            by_word[word.group()].append((english, chinese))
-        by_prefix[chinese[:2]].append((english, chinese))
-    names = {english.casefold(): chinese for english, chinese in pairs}
+            by_word[word.group()].append((english, chinese, skill_context))
+        by_prefix[chinese[:2]].append((english, chinese, skill_context))
+    names = {_term_key(english): chinese for english, chinese, _ in pairs}
     return dict(by_word), dict(by_prefix), names
 
 
 def official_index(official_records=None):
     if official_records is None:
         official_records = records()
-    return _index(tuple((row['english'], row['chinese']) for row in official_records))
+    return _index(tuple((row['english'], row['chinese'], bool(row.get('skill_context'))) for row in official_records))
 
 
 def _matches(sentence, *, official_records=None, custom=None):
@@ -106,16 +116,21 @@ def _matches(sentence, *, official_records=None, custom=None):
     words = dict.fromkeys(_WORD.findall(sentence.casefold()))
     candidates = []
     for word in words:
-        for english, chinese in by_word.get(word, ()):
+        for english, chinese, skill_context in by_word.get(word, ()):
             for hit in _latin_spans(english, sentence):
+                if skill_context and not re.search(r'\b(?:cast|use|dodge|bait|used|skill|ability)\s+(?:the\s+)?$',
+                                                   sentence[:hit.start()], re.I):
+                    continue
                 candidates.append((hit.span(), english, (english, chinese)))
     has_han = contains_han(sentence)
     if has_han:
         for i, char in enumerate(sentence):
             prefixes = (char, sentence[i:i+2]) if i+1 < len(sentence) else (char,)
             for prefix in prefixes:
-                for english, chinese in by_prefix.get(prefix, ()):
+                for english, chinese, skill_context in by_prefix.get(prefix, ()):
                     if not sentence.startswith(chinese, i):
+                        continue
+                    if skill_context and not re.search(r'(?:放|用|躲|交|骗|等|开)(?:下|了|个)?\s*$', sentence[:i]):
                         continue
                     if len(chinese) == 1 and not re.match(
                             r'(?:在|去|守|推|没大|开大|残血|消失|来了|回城)', sentence[i+1:]):
@@ -126,31 +141,30 @@ def _matches(sentence, *, official_records=None, custom=None):
                             continue
                     candidates.append(((i, i+len(chinese)), english, (english, chinese)))
     for canonical, chinese, alias, trigger in COMMUNITY_TERMS:
-        hits = list(_latin_spans(alias, sentence)) if alias else []
+        hits = [(hit.span(), hit.group()) for hit in _latin_spans(alias, sentence)] if alias else []
         if has_han:
-            hits.extend(re.finditer(trigger or re.escape(chinese), sentence))
-        for hit in hits:
-            matched = chinese if trigger else hit.group()
-            label = names.get(canonical.casefold(), chinese)
-            candidates.append(((hit.end()-len(matched), hit.end()), canonical,
-                               (matched, f'{canonical}（{label}）')))
+            hits.extend(((hit.end()-len(chinese), hit.end()), chinese)
+                        for hit in re.finditer(trigger or re.escape(chinese), sentence))
+        for span, matched in hits:
+            label = names.get(_term_key(canonical), chinese)
+            candidates.append((span, canonical, (matched, f'{canonical}（{label}）')))
     custom = custom or {}
     for key, row in custom.items():
         names_to_match = dict.fromkeys((row['english'], row['chinese'], *row['aliases']))
         for name in names_to_match:
-            if key in names and (name.casefold() == key or name == names[key]):
+            if key in names and (_term_key(name) == key or name == names[key]):
                 continue
             if len(name) == 1 and name.casefold() != sentence.strip().casefold():
                 continue
             for hit in _latin_spans(name, sentence):
                 candidates.append((hit.span(), key, (name, row['chinese'])))
     # Prefer full actions to contained aliases. A concept needs only one hint.
-    candidates.sort(key=lambda item: (item[0][0]-item[0][1], item[1].casefold() not in custom))
+    candidates.sort(key=lambda item: (item[0][0]-item[0][1], _term_key(item[1]) not in custom))
     selected, occupied = set(), []
     for (start, end), canonical, pair in candidates:
         if any(start < right and end > left for left, right in occupied):
             continue
-        key = canonical.casefold()
+        key = _term_key(canonical)
         if key not in selected and len(selected) == 10:
             continue
         occupied.append((start, end))
@@ -170,7 +184,8 @@ def matching_terms(sentence, *, official_records=None, custom=None):
 
 # These community aliases name an entity without adding a verb or an instruction.
 _ENTITY_ALIASES = frozenset(('Abrams', 'Silver', 'McGinnis', 'Wraith', 'Vindicta', 'Seven',
-                            'Knockdown', 'Viscous', 'Stamina Mastery', 'Mid Boss', 'Rejuvenator'))
+                            'Knockdown', 'Viscous', 'Stamina Mastery', 'Mid Boss', 'Rejuvenator',
+                            'Walker', 'Trooper'))
 _MARKER = re.compile(r'ZXQ[0-9]+QXZ', re.I)
 
 
@@ -183,12 +198,15 @@ def protect_terms(sentence, target, *, official_records=None, custom=None):
         matched = sentence[start:end]
         if row:
             replacement = row['english' if target == 'en' else 'chinese']
-        elif matched.casefold() == key or matched == chinese:
-            if matched.casefold() == key and key in AMBIGUOUS:
+        elif _term_key(matched) == key or matched == chinese:
+            if _term_key(matched) == key and key in AMBIGUOUS:
                 continue  # A literal substitution cannot resolve ordinary uses of names like Ivy.
             replacement = canonical if target == 'en' else chinese
         elif canonical in _ENTITY_ALIASES:
-            replacement = canonical if target == 'en' else chinese
+            english = 'MidBoss' if key == 'mid boss' and chinese else canonical
+            replacement = english if target == 'en' else chinese
+        elif key == 'soul urn' and matched.casefold() in {'魂罐', 'spirit urn'}:
+            replacement = 'Soul Urn' if target == 'en' else chinese
         else:
             continue
         if replacement and replacement == replacement.strip() and not _MARKER.search(replacement):

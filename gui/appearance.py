@@ -138,7 +138,7 @@ class EntryCards:
         self.canvas.configure(height=min(self._height_limit,len(rows)*self.row_height if rows else 125))
         self.title.configure(text={'review':'待核对译文','processed':'处理记录','memory':'旧历史记录'}.get(tab,'当前词条'))
         self.count.configure(text=f'{len(rows)} 条')
-        signature=tuple((r['key'],r.get('original'),r.get('translation'),r.get('source'),r.get('status')) for r in rows)
+        signature=tuple((r['key'],r.get('original'),r.get('translation'),r.get('source'),r.get('status'),r.get('cat')) for r in rows)
         if signature!=self._signature:self._view=None
         self._signature=signature
         self.selected_key=selected_key if any(r['key']==selected_key for r in rows) else None
@@ -185,6 +185,7 @@ class EntryCards:
             card.configure(height=row_height)
             card.pack(fill='x')
             meta='待确认' if self.tab=='review' else {'accepted':'已加入词库','edited':'已修改','rejected':'已忽略'}.get(row.get('status'),'历史' if self.tab=='memory' else row.get('source_label',''))
+            if self.tab=='reference':meta=row.get('cat') or meta
             parts['source'].configure(text=meta)
             original=row.get('original') or key
             parts['button'].configure(text=original if len(original)<=48 else original[:47]+'…')

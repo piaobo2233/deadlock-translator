@@ -685,6 +685,24 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(d.selected['key'], last['key'])
         self.assertEqual(str(d.draft), editor)
 
+    def test_game_terms_are_grouped_and_category_searches_are_combined(self):
+        d = self.dictionary()
+        d.resources.records = [dict(english='Avalanche', chinese='雪崩', category='技能'),
+                               dict(english='Zenith', chinese='天顶', category='英雄'),
+                               dict(english='Beacon', chinese='信标', category='物品'),
+                               dict(english='Anchor', chinese='锚点', category='英雄'),
+                               dict(english='Barricade', chinese='路障', category='物品')]
+        d.refresh()
+        self.assertEqual([row['original'] for row in d.rows[:5]],
+                         ['Anchor', 'Zenith', 'Barricade', 'Beacon', 'Avalanche'])
+        d.category.set('装备')
+        d.category_filter.event_generate('<<ComboboxSelected>>')
+        self.app.root.update()
+        self.assertEqual([row['original'] for row in d.rows], ['Barricade', 'Beacon'])
+        d.keyword.set('信标')
+        d.refresh()
+        self.assertEqual([row['original'] for row in d.rows], ['Beacon'])
+
     def test_native_gold_slider_can_be_dragged_and_persisted(self):
         self.app.open_page('ingame');self.app.root.geometry('1210x850+20+20');self.app.root.update()
         def walk(w):

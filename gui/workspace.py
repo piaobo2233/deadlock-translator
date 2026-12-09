@@ -4,6 +4,7 @@ from pathlib import Path
 
 from app.storage import store
 from app.config.providers import FREE_ENDPOINT, PROVIDERS, draft_config, provider_label
+from app.translation.terms import TERM_CATEGORIES
 from gui.theme import COLORS as C
 from gui.appearance import EntryCards, panel, text, heading, section, module, placeholder
 
@@ -432,7 +433,7 @@ class Dictionary:
         th = self.th
         parent = module(parent, th, '词库')
         head = heading(parent, th, '游戏术语')
-        text(head, th, '为支持提示词的 AI 翻译提供名称和别名。', small=True, muted=True).pack(
+        text(head, th, '按类别查找官方名称、玩家叫法和自定义术语。', small=True, muted=True).pack(
             anchor='w', pady=(5, 3))
         self.resource_status = text(head, th, '', small=True, muted=True, wraplength=700, justify='left')
         self.resource_status.pack(fill='x', pady=(0, 10))
@@ -460,6 +461,14 @@ class Dictionary:
         self.editor.pack(fill='both', expand=True)
 
         self.keyword = th.tk.StringVar()
+        filters = panel(left, th)
+        filters.pack(fill='x', pady=(0, 8))
+        text(filters, th, '分类', small=True).pack(side='left', padx=(0, 8))
+        self.category = th.tk.StringVar(value='全部分类')
+        self.category_filter = th.ttk.Combobox(filters, textvariable=self.category, width=13,
+                                               values=('全部分类', *TERM_CATEGORIES), state='readonly')
+        self.category_filter.pack(side='left')
+        self.category_filter.bind('<<ComboboxSelected>>', self.refresh)
         border, search = th.entry(left, self.keyword, width=20)
         border.pack(fill='x', pady=(0, 12))
         self.search = search
@@ -501,13 +510,16 @@ class Dictionary:
             status = '未载入本机官方术语，可在「设置 → 游戏资料」准备。'
         self.resource_status.configure(text=status)
         keyword = self.keyword.get().strip().casefold()
-        self.rows = [row for row in rows if not keyword or keyword in ' '.join(
-            str(row.get(key, '')) for key in ('original', 'translation', 'aliases')).casefold()]
+        category = self.category.get()
+        self.rows = [row for row in rows if (category == '全部分类' or row['cat'] == category)
+                     and (not keyword or keyword in ' '.join(
+                         str(row.get(key, '')) for key in ('original', 'translation', 'aliases')).casefold())]
         for row in self.rows:
             row['source_label'] = ('已修改' if row['source'] == 'custom' and self.has_reference(row)
                                    else SOURCE_NAMES[row['source']])
         key = self.state['selected']
         self.list.set_rows(self.rows, key, 'reference')
+        self.list.title.configure(text=category if category != '全部分类' else '按类别排列')
         self.count.configure(text=f'显示 {len(self.rows)} / 共 {len(rows)} 条')
         if not self.editing:
             self.select(key)
@@ -644,6 +656,7 @@ class Dictionary:
             return
         if self.selected is None:
             self.keyword.set('')
+            self.category.set('全部分类')
             self.state['selected'] = key
             self.refresh()
         self.list.reveal(key)

@@ -106,6 +106,30 @@ class GameResourcesTests(unittest.TestCase):
         self.assertIsNone(service.inspect(self.app)[0])
         self.assertTrue(service.cache_path(self.app).is_file())
 
+    def test_new_terms_load_from_unchanged_install_with_a_legacy_cache(self):
+        examples = {'citadel_main': [('walker_unit', 'Walker', '机甲'),
+                                    ('irrelevant_menu', 'Open menu', '打开菜单')],
+                    'citadel_heroes': [('ability_fixture', 'Still Life', '静物'),
+                                       ('ability_fixture_header', 'Field label:', '字段说明：'),
+                                       ('ability_fixture/slow', 'Small effect', '减速小效果'),
+                                       ('ability_fixture_item', 'Fixture Beacon', '另一个技能')]}
+        for group, pairs in examples.items():
+            folder = self.game / 'resource/localization' / group
+            for index, language in ((1, 'english'), (2, 'schinese')):
+                with (folder / f'{group}_{language}.txt').open('a', encoding='utf-8') as source:
+                    for pair in pairs:
+                        source.write(f'"{pair[0]}" "{pair[index]}"\n')
+        info = service.prepare(self.app, self.game)
+        info['terms']['version'] = 1
+        info['terms']['terms'] = [row for row in info['terms']['terms'] if row['english'] == 'Fixture Beacon']
+        path = service.cache_path(self.app)
+        store.atomic_write_json(path, info)
+        before = path.read_bytes()
+        actual = service.catalogue('terms', self.app)['terms']
+        self.assertEqual({row['english']: row['category'] for row in actual},
+                         {'Fixture Beacon': '英雄', 'Still Life': '技能', 'Walker': '地图与目标'})
+        self.assertEqual(path.read_bytes(), before)
+
     def test_archive_or_source_change_invalidates_even_if_build_unchanged(self):
         service.prepare(self.app, self.game)
         self.assertTrue(service.catalogue('quick_chat', self.app))
