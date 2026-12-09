@@ -232,7 +232,7 @@ class QualityIterationTests(unittest.TestCase):
         with patch('app.translation.terms.records', return_value=catalogue), patch.object(
                 ChatCompletionClient, 'request', side_effect=[mock_free, mock_paid]) as request:
             # Reproduce rc.6's persisted MyMemory response for this exact text.
-            legacy = ManualEngine(self.root, config)
+            legacy = ManualEngine(self.root, config | {'builtins_enabled': False})
             self.assertEqual(legacy.translate_result(text).text, mock_free.text)
             self.assertEqual(legacy.journal.read(text)['state'], 'validated')
             config.update(DEEPSEEK, api_key='fixture')
@@ -246,10 +246,46 @@ class QualityIterationTests(unittest.TestCase):
             self.assertIn('天锤 = Knockdown（天锤压顶）', request.call_args.kwargs['system_prompt'])
             self.assertEqual(legacy.journal.read(text)['result']['translation'], mock_free.text)
             config.update(PRESETS['mymemory'], api_key='')
+            config['builtins_enabled'] = False
             self.assertEqual(manual.translate(text).text, mock_free.text)
             self.assertEqual(request.call_count, 2)
             self.assertFalse(matching_terms('老七岁那年看了一本天锤漫画'))
             self.assertEqual(matching_terms('买天锤压顶'), (('Knockdown', '天锤压顶'),))
+
+    def test_mymemory_protects_terms_in_full_message_and_never_returns_broken_markers(self):
+        from app.translation.custom_terms import save_custom_term
+        from app.translation.manual import ManualTranslator
+
+        cfg = dict(PRESETS['mymemory'], api_key='', translate_api=True, send_target='en')
+        manual = ManualTranslator(self.root, lambda: cfg)
+        save_custom_term(self.root, None, 'Glass Cannon', '玻璃炮', ['玻璃火炮'])
+        requests = []
+
+        def reply(request, **kwargs):
+            requests.append(parse_qs(urlsplit(request.full_url).query))
+            payloads = ["Don't fight zxq01qxz. Buy ZXQ02QXZ before fighting ZXQ03QXZ in 5 seconds.",
+                        'They have ZXQ01QXZ and ZXQ01QXZ.', 'They have ZXQ01QXZ.']
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps(dict(responseStatus=200,
+                responseData=dict(translatedText=payloads[len(requests)-1]))).encode()
+            return response
+
+        names = [dict(english='Seven', chinese='柒'), dict(english='Knockdown', chinese='天锤压顶')]
+        with patch('app.translation.terms.records', return_value=names), patch('urllib.request.urlopen', side_effect=reply):
+            original = '别打赛文，买玻璃火炮，5秒后再打赛文'
+            cfg['builtins_enabled'] = False
+            with patch.object(ChatCompletionClient, 'request', return_value=ApiResponse(text='Old free translation.')):
+                self.assertEqual(manual.translate(original).text, 'Old free translation.')
+            cfg['builtins_enabled'] = True
+            good = manual.translate(original)
+            self.assertEqual(good.text, "Don't fight Seven. Buy Glass Cannon before fighting Seven in 5 seconds.")
+            self.assertEqual(manual.translate(original).text, good.text)
+            self.assertEqual(requests[0], {'q': ['别打ZXQ01QXZ，买ZXQ02QXZ，5秒后再打ZXQ03QXZ'], 'langpair': ['zh-CN|en']})
+            for original in ('对面有老七，买个天锤', '他们有赛文，买天锤压顶'):
+                failed = manual.translate(original)
+                self.assertFalse(failed.successful)
+                self.assertIn('未完整保留游戏术语', failed.reason)
+            self.assertEqual(len(requests), 3)
 
     def test_custom_game_terms_preserve_official_records_and_reach_ai_requests(self):
         from app.config.providers import DEEPSEEK

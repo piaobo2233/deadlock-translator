@@ -1,4 +1,4 @@
-"""Small official-name dictionary; sentences receive references, never word splicing."""
+"""Match game names once for model hints and literal name protection."""
 from collections import defaultdict
 from functools import lru_cache
 import re
@@ -101,7 +101,7 @@ def official_index(official_records=None):
     return _index(tuple((row['english'], row['chinese']) for row in official_records))
 
 
-def matching_terms(sentence, *, official_records=None, custom=None):
+def _matches(sentence, *, official_records=None, custom=None):
     by_word, by_prefix, names = official_index(official_records)
     words = dict.fromkeys(_WORD.findall(sentence.casefold()))
     candidates = []
@@ -146,19 +146,72 @@ def matching_terms(sentence, *, official_records=None, custom=None):
                 candidates.append((hit.span(), key, (name, row['chinese'])))
     # Prefer full actions to contained aliases. A concept needs only one hint.
     candidates.sort(key=lambda item: (item[0][0]-item[0][1], item[1].casefold() not in custom))
-    selected, occupied = {}, []
+    selected, occupied = set(), []
     for (start, end), canonical, pair in candidates:
         if any(start < right and end > left for left, right in occupied):
             continue
-        occupied.append((start, end))
         key = canonical.casefold()
+        if key not in selected and len(selected) == 10:
+            continue
+        occupied.append((start, end))
         row = custom.get(key)
         if row:
             pair = (sentence[start:end], f"{row['english']}（{row['chinese']}）")
+        yield start, end, key, pair, row, canonical, names.get(key)
+        selected.add(key)
+
+
+def matching_terms(sentence, *, official_records=None, custom=None):
+    selected = {}
+    for _, _, key, pair, *_ in _matches(sentence, official_records=official_records, custom=custom):
         selected.setdefault(key, pair)
-        if len(selected) == 10:
-            break
     return tuple(selected.values())
+
+
+# These community aliases name an entity without adding a verb or an instruction.
+_ENTITY_ALIASES = frozenset(('Abrams', 'Silver', 'McGinnis', 'Wraith', 'Vindicta', 'Seven',
+                            'Knockdown', 'Viscous', 'Stamina Mastery', 'Mid Boss', 'Rejuvenator'))
+_MARKER = re.compile(r'ZXQ[0-9]+QXZ', re.I)
+
+
+def protect_terms(sentence, target, *, official_records=None, custom=None):
+    if target not in {'en', 'zh-Hans'} or _MARKER.search(sentence):
+        return sentence, {}, ()
+    spans, selected = [], {}
+    for start, end, key, pair, row, canonical, chinese in _matches(
+            sentence, official_records=official_records, custom=custom):
+        matched = sentence[start:end]
+        if row:
+            replacement = row['english' if target == 'en' else 'chinese']
+        elif matched.casefold() == key or matched == chinese:
+            if matched.casefold() == key and key in AMBIGUOUS:
+                continue  # A literal substitution cannot resolve ordinary uses of names like Ivy.
+            replacement = canonical if target == 'en' else chinese
+        elif canonical in _ENTITY_ALIASES:
+            replacement = canonical if target == 'en' else chinese
+        else:
+            continue
+        if replacement and replacement == replacement.strip() and not _MARKER.search(replacement):
+            spans.append((start, end, replacement))
+            selected.setdefault(key, pair)
+    parts, replacements = [], {}
+    cursor = 0
+    for index, (start, end, replacement) in enumerate(sorted(spans), 1):
+        marker = f'ZXQ{index:02d}QXZ'
+        parts.extend((sentence[cursor:start], marker))
+        replacements[marker] = replacement
+        cursor = end
+    parts.append(sentence[cursor:])
+    return ''.join(parts), replacements, tuple(selected.values())
+
+
+def restore_terms(translation, replacements):
+    if not replacements:
+        return translation
+    found = sorted(match.group().upper() for match in _MARKER.finditer(translation))
+    if found != sorted(replacements):
+        return None
+    return _MARKER.sub(lambda match: replacements[match.group().upper()], translation)
 
 
 def hint(sentence=None, *, matches=None):

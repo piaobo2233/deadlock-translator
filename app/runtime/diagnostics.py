@@ -9,10 +9,10 @@ import uuid
 from app.storage import store
 from app.storage.locking import config_lock
 
-MAX_EVENTS = 120
-MAX_SESSIONS = 3
-MAX_BYTES = 256 * 1024
-RETENTION = 7 * 86400
+MAX_EVENTS = 600
+MAX_SESSIONS = 12
+MAX_BYTES = 2 * 1024 * 1024
+RETENTION = 60 * 60
 SESSION = uuid.uuid4().hex
 STAGES = {'capture', 'ocr', 'translation', 'display', 'input', 'resources', 'update', 'navigation'}
 STATES = {'started', 'ready', 'blocked', 'failed', 'completed', 'cancelled', 'snapshot'}

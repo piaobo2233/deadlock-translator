@@ -27,10 +27,11 @@ RETRY_EXCEPTIONS = frozenset({
 TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
-def free_request(endpoint, text, target, source='auto'):
+FREE_MAX_BYTES = 500
+
+
+def free_source_language(text, target, source):
     from app.recognition.languages import contains_han, receive_language, script_model
-    if len(text.encode('utf-8')) > 500:
-        raise ValueError('免费通道单句上限为 500 字节，可切换其他服务')
     if source == 'auto':
         source = receive_language(text)
         if source == 'mixed':
@@ -39,6 +40,13 @@ def free_request(endpoint, text, target, source='auto'):
                 script or ('zh-Hans' if contains_han(text) else 'en'))
         elif not source:
             source = 'zh-Hans' if contains_han(text) else 'en'
+    return source
+
+
+def free_request(endpoint, text, target, source='auto'):
+    if len(text.encode('utf-8')) > FREE_MAX_BYTES:
+        raise ValueError('免费通道单句上限为 500 字节，可切换其他服务')
+    source = free_source_language(text, target, source)
     source = 'zh-CN' if source == 'zh-Hans' else source
     target = 'zh-CN' if target == 'zh-Hans' else target
     query = urlencode({'langpair': f'{source}|{target}', 'q': text})

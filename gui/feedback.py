@@ -79,25 +79,6 @@ def fresh(at, now, maximum):
     return type(at) in (int, float) and 0 <= now-at <= maximum
 
 
-def marker_path(root):
-    return Path(root) / '.temp' / 'feedback-marker.json'
-
-
-def read_mark(root, *, now):
-    value = store.read_json(marker_path(root), {})
-    at = value.get('at') if isinstance(value, dict) else None
-    return at if fresh(at, now, 86400) else None
-
-
-def mark_problem(root):
-    path = marker_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    at = int(time.time())
-    if not store.atomic_write_json(path, {'at': at}):
-        raise OSError('问题时间未能保存')
-    return at
-
-
 def recent_problem(runtime, diagnosis, sessions, *, now):
     from app.config.providers import PROVIDERS
 
@@ -179,18 +160,15 @@ def diagnostic_snapshot(root, *, now=None):
     summary['服务商'] = provider_label(cfg)
     try:summary['版本']=(Path(root)/'VERSION').read_text(encoding='utf-8-sig').strip()
     except OSError:summary['版本']='未知'
-    from app.runtime.diagnostics import history
+    from app.runtime.diagnostics import RETENTION, history
     summary['近期阶段事件']=history(root, now=now)
     from app.runtime.diagnostic_session import read_report, event_fields
-    diagnosis = read_report(root)
-    summary['运行模式'] = '问题诊断' if cfg['diagnostic_mode'] else '正常翻译'
+    diagnosis = read_report(root, now=now)
+    summary['运行模式'] = '最近 60 分钟滚动诊断'
     summary['最近问题诊断明细'] = diagnosis
     summary['最近问题'] = recent_problem(runtime, diagnosis, summary['近期阶段事件'], now=now)
-    mark = read_mark(root, now=now)
-    if mark:
-        summary['问题标记时间'] = mark
-    summary['诊断保留']='最多 3 个进程会话，每会话 120 条，7 天；文件上限 256 KiB；缺失证据无法判断'
-    if isinstance(runtime,dict):
+    summary['诊断保留']='最近 60 分钟；每分钟按阶段保留最近的代表事件，并汇总计数。'
+    if isinstance(runtime,dict) and fresh(runtime.get('at'), now, RETENTION):
         summary['诊断']={k:v for k,v in runtime.items() if isinstance(k,str) and
             (k in {'at','paused','game','game_foreground','ocr_confirmed','ocr_boxes','translated','display_layout_waiting',
                    'hard_offline','pipeline_errors','queue_pending','queue_display','queue_replaced'} or
@@ -203,7 +181,7 @@ def diagnostic_snapshot(root, *, now=None):
         capture = runtime.get('recognition_evidence')
         summary['诊断']['详细日志写入'] = numeric_fields(capture, {'writes', 'failures', 'dropped_events'})
         latest_api = capture.get('recent_api') if isinstance(capture, dict) else None
-        if isinstance(latest_api, dict):
+        if isinstance(latest_api, dict) and fresh(latest_api.get('at'), now, RETENTION):
             summary['诊断']['最近接口回执'] = event_fields('api_return', **{
                 key:value for key,value in latest_api.items() if key != 'stage'})
         summary['诊断']['状态是否实时'] = fresh(runtime.get('at'), now, 10)
@@ -237,7 +215,7 @@ def optional_text(root, session_at=None):
             row=json.loads(line)
         except ValueError:
             continue
-        if isinstance(row,dict) and type(row.get('at')) in (int,float) and row['at'] >= session_at:
+        if isinstance(row,dict) and type(row.get('at')) in (int,float) and row['at'] >= max(session_at, time.time() - 3600):
             selected={k:row[k] for k in ('at','text','original','translation','translated','out','verdict','reason_code')
                       if k in row and isinstance(row[k],(str,int,float))}
             if selected:
@@ -253,16 +231,19 @@ def report(root, *, include_text=False, snapshot=None):
     issue = summary['最近问题']
     times = [datetime.fromtimestamp(diagnosis[key]).strftime('%Y-%m-%d %H:%M:%S')
              for key in ('started_at', 'updated_at') if key in diagnosis]
+    overview = {key: value for key, value in summary.items()
+                if key not in {'近期阶段事件', '最近问题诊断明细'}}
     lines = ['反馈诊断', issue.get('title', '暂无可定位的近期异常'), issue.get('next_step', ''),
              '最近一段问题诊断', *times, *reason_lines(diagnosis), '',
-             json.dumps(summary,ensure_ascii=False,indent=2),'','最近运行的错误与警告分类：']
+             json.dumps(overview,ensure_ascii=False,indent=2),'','最近运行的错误与警告分类：']
     log, session_at = log_session(root)
     if session_at is None:
         lines.append('没有可确认的最近会话标记；未附带历史文字。')
     if not summary.get('诊断', {}).get('状态是否实时'):
         lines.append('运行统计已过期，仅供历史排查。')
     classified=[]
-    for line in log.splitlines():
+    log_lines = log.splitlines() if session_at is not None and fresh(session_at, time.time(), 3600) else ()
+    for line in log_lines:
         warning = re.match(r'^\s*(\[\d\d:\d\d:\d\d\]\s+)?(\[(?:error|warn)\])\s+(.*)', line)
         if not warning:
             continue
@@ -329,11 +310,6 @@ def export(root,path,content,*,images=(),snapshot=None,attachment=''):
                         row.get('stage') == 'api_return' and row.get('at') == latest_api.get('at')
                         for row in events):
                     events.append(latest_api)
-                for event in events:
-                    at = event.get('at')
-                    mark = safe.get('问题标记时间')
-                    if mark and type(at) in (int, float):
-                        event['距问题标记秒'] = round(at - mark, 2)
                 events.sort(key=lambda event: event.get('at', 0))
                 safe['问题诊断统计'] = details
                 archive.writestr('状态.json',json.dumps(safe,ensure_ascii=False,indent=2))
@@ -363,7 +339,6 @@ def build(parent, app):
     from app.platform.desktop import _open_path
     from app.runtime.diagnostic_session import read_report
     from app.runtime.diagnostics import history
-    from gui import pages
     from gui.workspace import fold
 
     th = app.th
@@ -385,7 +360,6 @@ def build(parent, app):
     images = []
     editor = None
     showing_issue = None
-    diagnostic_switch = None
 
     def refresh():
         nonlocal showing_issue
@@ -396,7 +370,7 @@ def build(parent, app):
             showing_issue = issue
             stamp = time.strftime('%H:%M:%S',time.localtime(issue['at'])) if issue else ''
             recent.configure(text=f"{stamp} · {issue['title']}" if issue else '暂无可定位的近期异常')
-            next_step.configure(text=issue.get('next_step','问题复现时可标记时间，随后直接导出日志。'))
+            next_step.configure(text=issue.get('next_step','诊断自动保留最近 60 分钟，问题发生后可直接导出。'))
             route = issue.get('action')
             if route:
                 action.configure(text='打开接口配置' if route=='api' else '打开识别设置',
@@ -404,23 +378,6 @@ def build(parent, app):
                 action.pack(before=actions, anchor='w')
             else:
                 action.pack_forget()
-
-    def remember():
-        try:
-            now = mark_problem(app.root_dir)
-        except OSError:
-            notice.configure(text='问题时间保存失败。仍可导出已有日志。',fg=C['err'])
-            return
-        stamp = time.strftime('%H:%M:%S',time.localtime(now))
-        if not pages._load_config(app.root_dir)['diagnostic_mode']:
-            enabled = pages._save('diagnostic_mode', True, app)
-            if enabled and diagnostic_switch is not None:
-                diagnostic_switch.set(True)
-            suffix = '已保存开启诊断。复现后直接导出。' if enabled else '诊断模式未能开启，可导出已有日志。'
-        else:
-            suffix = '诊断已开启，复现后可直接导出。'
-        notice.configure(text=f'已标记问题时间 {stamp} · {suffix}',fg=C['ok'])
-        refresh()
 
     def save():
         attachment = editor.get('1.0','end-1c') if editor is not None and include_text.get() else ''
@@ -438,15 +395,9 @@ def build(parent, app):
 
     export_button = th.button(actions, '导出诊断包', save, kind='primary')
     export_button.pack(side='left')
-    mark_button = th.button(actions, '记录一次问题', remember)
-    mark_button.pack(side='left', padx=(10, 0))
 
     def evidence(parent):
-        nonlocal editor, diagnostic_switch
-        from app.config.specification import BY_KEY
-        spec = BY_KEY['diagnostic_mode']
-        _, holder = pages._row(parent, th, spec['label'], spec['hint'], app)
-        diagnostic_switch = pages._switch(app, holder, 'diagnostic_mode', pages._load_config(app.root_dir))
+        nonlocal editor
         image_row = panel(parent, th)
         image_row.pack(anchor='w', pady=(6, 0))
         image_status = text(parent, th, '未附带截图', small=True, muted=True)
@@ -486,7 +437,7 @@ def build(parent, app):
         remove = th.link(image_row,'移除截图',detach)
 
     fold(body, app, '附加证据', evidence)
-    app.feedback_controls = dict(export=export_button, mark=mark_button, recent=recent, action=action)
+    app.feedback_controls = dict(export=export_button, recent=recent, action=action)
     app._refresh_feedback = refresh
     refresh()
 

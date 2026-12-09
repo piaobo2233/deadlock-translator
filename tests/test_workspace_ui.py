@@ -614,8 +614,7 @@ class WorkspaceTests(unittest.TestCase):
         controls['action'].invoke()
         self.assertEqual(self.app.current, 'api')
         self.app.open_page('settings')
-        controls['mark'].invoke()
-        self.assertTrue(store.read_json(self.config)['diagnostic_mode'])
+        self.assertNotIn('mark', controls)
         destination = self.root/'feedback-fixture'
         with patch('gui.feedback.bundle_directory',return_value=destination), \
                 patch('os.startfile') as reveal, \
@@ -626,7 +625,7 @@ class WorkspaceTests(unittest.TestCase):
         with zipfile.ZipFile(next(destination.glob('*.zip'))) as archive:
             self.assertIn('状态.json', archive.namelist())
             self.assertNotIn('自选文字.txt', archive.namelist())
-            self.assertTrue(json.loads(archive.read('状态.json'))['问题标记时间'])
+            self.assertIn('60 分钟', json.loads(archive.read('状态.json'))['诊断保留'])
 
     def test_display_only_font_slider_preserves_other_config(self):
         self.app.open_page('ingame');self.app.root.update()

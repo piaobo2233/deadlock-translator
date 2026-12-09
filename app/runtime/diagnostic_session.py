@@ -1,4 +1,4 @@
-"""Opt-in translation observations, written in batches without chat or images."""
+"""Rolling, redacted translation observations written in batches."""
 from collections import Counter, OrderedDict, deque
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -7,7 +7,7 @@ import time
 
 from app.config.providers import PRESETS
 from app.presentation.reasons import LABELS
-from app.runtime.diagnostics import http_status
+from app.runtime.diagnostics import RETENTION, http_status
 from app.storage import store
 
 
@@ -34,7 +34,9 @@ REASONS = set(LABELS) | {
     'source_changed', 'suspended', 'window_not_viewable', 'source_outside_screen',
 }
 LANGUAGES = {'zh-Hans', 'en', 'ru', 'ja', 'ko', 'mixed', 'unknown'}
-MAX_EVENTS = 160
+MESSAGE_IDS = 160
+EVENTS_PER_STAGE_PER_MINUTE = 16
+MAX_REPORT_BYTES = 4 * 1024 * 1024
 
 
 def path(root):
@@ -66,27 +68,43 @@ def event_fields(stage, **values):
     return row
 
 
-def read_report(root):
-    file = path(root)
+def _read_window(file, now):
     try:
-        if not file.is_file() or file.stat().st_size > 256 * 1024:
-            return {}
+        if not file.is_file() or file.stat().st_size > MAX_REPORT_BYTES:
+            return {}, [], None
+        report = store.read_json(file, None)
     except OSError:
+        return {}, [], None
+    if not isinstance(report, dict) or report.get('version') not in (1, 2):
+        return {}, [], None
+    cutoff = now - RETENTION
+    counts = {}
+    buckets = report.get('minutes')
+    if isinstance(buckets, dict):
+        for key, row in buckets.items():
+            if key.isascii() and key.isdigit() and len(key) <= 12 and isinstance(row, dict):
+                minute = int(key)
+                if cutoff // 60 <= minute <= now // 60:
+                    counts[minute] = Counter({name: val for name, val in row.items()
+                        if (name in COUNTERS or name == 'discarded') and type(val) is int and val >= 0})
+    events = report.get('events')
+    events = [event_fields(**row) for row in events if isinstance(row, dict)
+              and isinstance(row.get('stage'), str) and row['stage'] in STAGES
+              and type(row.get('at')) is int and cutoff <= row['at'] <= now] if isinstance(events, list) else []
+    updated = report.get('updated_at')
+    return counts, events, updated if type(updated) is int and cutoff <= updated <= now else None
+
+
+def read_report(root, *, now=None):
+    now = int(time.time()) if now is None else int(now)
+    minutes, events, updated = _read_window(path(root), now)
+    if updated is None:
         return {}
-    data = store.read_json(file, None)
-    if not isinstance(data, dict) or data.get('version') != 1:
-        return {}
-    counts, events = data.get('counts'), data.get('events')
-    if not isinstance(counts, dict) or not isinstance(events, list):
-        return {}
-    times = {key: data[key] for key in ('started_at', 'updated_at') if type(data.get(key)) is int
-             and 0 < data[key] < 4_102_444_800}
-    dropped = data.get('dropped_events')
-    if type(dropped) is int and dropped >= 0:
-        times['dropped_events'] = dropped
-    return dict(**times, counts={k: v for k, v in counts.items() if k in COUNTERS and type(v) is int and v >= 0},
-                events=[event_fields(**row) for row in events[-MAX_EVENTS:] if isinstance(row, dict)
-                        and isinstance(row.get('stage'), str) and row['stage'] in STAGES])
+    counts = sum(minutes.values(), Counter())
+    dropped = counts.pop('discarded', 0)
+    starts = [event['at'] for event in events] + [minute * 60 for minute in minutes]
+    return dict(started_at=max(now - RETENTION, min(starts, default=updated)), updated_at=updated,
+                counts=dict(counts), events=events, dropped_events=dropped, minutes=minutes)
 
 
 def reason_lines(report):
@@ -105,8 +123,8 @@ class DiagnosticSession:
         self.file = path(root)
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._counts = Counter()
-        self._events = deque(maxlen=MAX_EVENTS)
+        self._counts = {}
+        self._events = {}
         self._messages = OrderedDict()
         self._display_seen = OrderedDict()
         self._dirty = False
@@ -114,7 +132,6 @@ class DiagnosticSession:
         self._start = time.monotonic()
         self.enabled = False
         self.recent_api = None
-        self._dropped_events = 0
         self.writes = 0
         self.failures = 0
         self.set_enabled(enabled)
@@ -123,13 +140,13 @@ class DiagnosticSession:
         with self._lock:
             if value and not self.enabled:
                 self._start = time.monotonic()
-                self._started_at = int(time.time())
-                self._counts.clear()
+                self._counts, events, _ = _read_window(self.file, int(time.time()))
                 self._events.clear()
-                self._dropped_events = 0
+                for event in events:
+                    self._append_window_event(event)
                 self._messages.clear()
                 self._display_seen.clear()
-                self._sequence = 0
+                self._sequence = max((event.get('message', 0) for event in events), default=0)
                 self._dirty = True
                 if self._thread is None:
                     self._thread = threading.Thread(target=self._writer, name='translation-diagnosis', daemon=True)
@@ -141,7 +158,8 @@ class DiagnosticSession:
             return
         with self._lock:
             if self.enabled:
-                self._counts.update(frames=1, boxes=boxes, empty_frames=int(not boxes))
+                counts = self._counts.setdefault(int(time.time()) // 60, Counter())
+                counts.update(frames=1, boxes=boxes, empty_frames=int(not boxes))
                 self._dirty = True
 
     def rejected(self, reason, *, has_text, evidence=None):
@@ -204,34 +222,53 @@ class DiagnosticSession:
                     if self._display_seen.get(key) == signature:
                         return
                     self._display_seen[key] = signature
-                    if len(self._display_seen) > MAX_EVENTS:
+                    if len(self._display_seen) > MESSAGE_IDS:
                         self._display_seen.popitem(last=False)
                 if key not in self._messages:
                     self._sequence += 1
                     self._messages[key] = self._sequence
                 fields['message'] = self._messages[key]
                 self._messages.move_to_end(key)
-                if len(self._messages) > MAX_EVENTS:
+                if len(self._messages) > MESSAGE_IDS:
                     self._messages.popitem(last=False)
+            now = int(time.time())
             if count:
-                self._counts[count] += 1
-            event = event_fields(stage, at=int(time.time()), elapsed_ms=round((time.monotonic()-self._start)*1000), **fields)
-            if len(self._events) == self._events.maxlen:
-                self._dropped_events += 1
-            self._events.append(event)
+                self._counts.setdefault(now // 60, Counter())[count] += 1
+            event = event_fields(stage, at=now, elapsed_ms=round((time.monotonic()-self._start)*1000), **fields)
+            self._append_window_event(event)
             self._dirty = True
+
+    def _append_window_event(self, event):
+        minute = event['at'] // 60
+        queue = self._events.setdefault((minute, event['stage']), deque(maxlen=EVENTS_PER_STAGE_PER_MINUTE))
+        if len(queue) == queue.maxlen:
+            self._counts.setdefault(minute, Counter())['discarded'] += 1
+        queue.append(event)
 
     def snapshot(self):
         with self._lock:
             return dict(enabled=self.enabled, writes=self.writes, failures=self.failures,
-                        recent_api=self.recent_api, dropped_events=self._dropped_events)
+                        recent_api=self.recent_api, dropped_events=sum(counts.get('discarded', 0) for counts in self._counts.values()))
 
     def _write(self):
         with self._lock:
-            if not self._dirty:
+            now = int(time.time())
+            cutoff = now - RETENTION
+            old_minutes = [minute for minute in self._counts if minute < cutoff // 60 or minute > now // 60]
+            for minute in old_minutes:
+                del self._counts[minute]
+            expired = False
+            for key, queue in list(self._events.items()):
+                while queue and not cutoff <= queue[0]['at'] <= now:
+                    queue.popleft()
+                    expired = True
+                if not queue:
+                    del self._events[key]
+            if not (self._dirty or old_minutes or expired):
                 return
-            payload = dict(version=1, started_at=self._started_at, updated_at=int(time.time()),
-                           counts=dict(self._counts), events=list(self._events), dropped_events=self._dropped_events)
+            events = sorted((event for queue in self._events.values() for event in queue), key=lambda row: row['at'])
+            payload = dict(version=2, updated_at=now, minutes={key: dict(value) for key, value in self._counts.items()},
+                           events=events)
             self._dirty = False
         if store.atomic_write_json(self.file, payload):
             self.writes += 1
@@ -241,7 +278,7 @@ class DiagnosticSession:
                 self._dirty = True
 
     def _writer(self):
-        while not self._stop.wait(2):
+        while not self._stop.wait(5):
             self._write()
         self._write()
 

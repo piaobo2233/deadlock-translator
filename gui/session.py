@@ -180,11 +180,6 @@ def run_desktop(
         #     这一步保证的是「用户改的值**退出时不会被旧值改回去**」，
         #     也就是标了 live=False 的键「重开翻译器后生效」这句提示真的成立。
         persisted = config_service.merge_disk_into_memory(config, fresh)
-        mode = fresh['diagnostic_mode']
-        if mode != evidence_log.enabled:
-            evidence_log.set_enabled(mode)
-            applied.append('diagnostic_mode')
-        config_application['diagnostic_mode'] = application_result('diagnostic_mode', mode)
         if not any(entry.get('state') == 'failed' for entry in config_application.values()):
             live_watch['stamp'] = stamp
         runtime_watch['at'] = 0.0

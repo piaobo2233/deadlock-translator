@@ -84,7 +84,6 @@ class FeedbackTests(unittest.TestCase):
 
         self.assertTrue(record(self.root,'translation','failed',code='api-test',
                                provider='deepseek',http_status=401))
-        mark = feedback.mark_problem(self.root)
         (self.root/'data/chatlog.jsonl').write_text(
             json.dumps(dict(at=time.time(),text='private-player-text'))+'\n',encoding='utf-8')
         with patch('gui.feedback.bundle_directory',return_value=self.root/'reports'):
@@ -94,10 +93,9 @@ class FeedbackTests(unittest.TestCase):
             status = json.loads(archive.read('状态.json'))
             self.assertEqual(status['最近问题']['title'],'DeepSeek 拒绝密钥（HTTP 401）')
             self.assertEqual(status['最近问题']['action'],'api')
-            self.assertEqual(status['问题标记时间'],mark)
+            self.assertIn('60 分钟', status['诊断保留'])
             events = [json.loads(line) for line in archive.read('阶段事件.jsonl').splitlines()]
             self.assertEqual(events[-1]['http_status'],401)
-            self.assertIn('距问题标记秒',events[-1])
             for name in archive.namelist():
                 payload = archive.read(name).decode()
                 self.assertNotIn('private-player-text',payload)

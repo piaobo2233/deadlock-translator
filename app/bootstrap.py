@@ -212,7 +212,7 @@ def main() -> int:
     from app.recognition.region import RecognitionGate
     recognition_gate = RecognitionGate(config.get('recognition_mode', 'realtime'))
     from app.runtime.diagnostic_session import DiagnosticSession
-    evidence_log = DiagnosticSession(input_scope.APP_DIR, enabled=config.get('diagnostic_mode', False))
+    evidence_log = DiagnosticSession(input_scope.APP_DIR, enabled=True)
     region_capture = None
     overlay = None
     receive_multilingual = bool(config.get('experimental_multilingual', True))

@@ -1,13 +1,14 @@
 """Chinese to English composer, isolated from screen admission and formal learning."""
 from pathlib import Path
 from dataclasses import replace
+from hashlib import sha256
 import threading
 import time
 
 from app.config.providers import FREE_ENDPOINT
 from app.recognition.languages import contains_han, latin_words
 from app.storage import store
-from app.storage.requests import RequestJournal, JournalError
+from app.storage.requests import RequestJournal, JournalError, RequestState
 from app.storage.usage import UsageStats
 from app.translation.control import RequestControl
 from app.translation.engine import TranslationEngine
@@ -82,6 +83,17 @@ class ManualEngine(TranslationEngine):
             suffix = '-free' if is_free else '-paid'
             scope = dict(journal.query_scope, domain=journal.query_scope['domain'] + suffix)
             self.journal = RequestJournal(journal.directory, query_scope=scope)
+            try:
+                record = self.journal.read(text)
+            except JournalError:
+                return
+        if (is_free and not self.offline and record
+                and record['state'] in {RequestState.VALIDATED.value, RequestState.SAVED.value}
+                and record['attempts'][-1]['params'].get('prompt_fingerprint') == sha256(b'').hexdigest()
+                and self._protect_free_terms(text)[1]):
+            # A completed legacy reply can be superseded. Active and unknown requests keep their fence.
+            scope = self.journal.query_scope
+            self.journal = RequestJournal(journal.directory, query_scope={**scope, 'domain': scope['domain'] + '-terms'})
 
     def _recover_decision(self, text, decision):
         if decision[0][1] == 'recovery_unsaved':

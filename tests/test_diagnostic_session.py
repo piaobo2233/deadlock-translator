@@ -2,7 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from app.config.defaults import default_config
 from app.presentation.receipts import DisplayState
@@ -85,6 +85,44 @@ class DiagnosticModeTests(unittest.TestCase):
             for item in ('未检出聊天框', '没读到正文', '同语种', 'API 后未得到可用译文', '译文未显示'):
                 self.assertIn(item, content)
             self.assertNotIn('sensitive-', content)
+
+    def test_rolling_diagnostics_keeps_a_full_match_across_restart(self):
+        import json
+        from app.runtime.diagnostics import RETENTION
+        from gui.feedback import export_diagnostics
+
+        start = 1_800_000_000
+        with TemporaryDirectory() as directory, patch.object(DiagnosticSession, '_writer'), \
+                patch('app.runtime.diagnostic_session.time.time', return_value=start) as clock:
+            sample = ChatCandidate('private-player', 'private-chat', 'team', bubble_id=2)
+            stages = ('ocr', 'admission', 'request_started', 'api_return', 'translation_finished', 'delivery', 'display')
+            capture = DiagnosticSession(directory, enabled=True)
+            for minute in range(71):
+                clock.return_value = start + minute * 60
+                if minute == 35:
+                    capture._write()
+                    capture.close()
+                    capture = DiagnosticSession(directory, enabled=True)
+                capture.frame(1)
+                for stage in stages:
+                    for _ in range(20):
+                        capture.event(sample, stage)
+            capture._write()
+            capture.close()
+            complete = read_report(directory)
+            self.assertEqual(complete['counts']['frames'], 61)
+            self.assertGreater(complete['dropped_events'], 0)
+            self.assertEqual({row['at'] for row in complete['events']}, {start + i * 60 for i in range(10, 71)})
+            self.assertEqual({row['stage'] for row in complete['events']}, set(stages))
+            on_disk = json.loads(path(directory).read_text('utf-8'))
+            self.assertTrue(all(row['at'] >= clock.return_value - RETENTION for row in on_disk['events']))
+            with patch('gui.feedback.bundle_directory', return_value=Path(directory)/'feedback'):
+                target = export_diagnostics(directory)
+            import zipfile
+            with zipfile.ZipFile(target) as archive:
+                raw = archive.read('阶段事件.jsonl').decode()
+                self.assertNotIn('private-', raw)
+                self.assertEqual(len(raw.splitlines()), len(complete['events']))
 
     def test_manual_missed_message_can_be_recorded_with_time(self):
         with TemporaryDirectory() as directory:

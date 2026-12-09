@@ -789,6 +789,16 @@ class TranslationEngine:
                 combined[field] = combined.get(field, 0) + value
             self._request.last_usage = combined
 
+    def _protect_free_terms(self, text):
+        from app.translation.client import FREE_MAX_BYTES
+        from app.translation.custom_terms import read_custom_terms
+        from app.translation.terms import protect_terms
+
+        if not self.builtins_enabled or len(text.encode('utf-8')) > FREE_MAX_BYTES:
+            return text, {}, ()
+        return protect_terms(text, getattr(self, 'target', 'zh-Hans'),
+                             custom=read_custom_terms(getattr(self, 'terms_root', None)))
+
     def _call_once(self, text: str):
         with self._state_lock:
             if not self._purpose():
@@ -808,13 +818,21 @@ class TranslationEngine:
                                              (self.api_key, self.endpoint, self.model, self.offline))
             prompt = getattr(self._request, 'prompt', self.system_prompt)
             parameters = getattr(self._request, 'parameters', None) or request_parameters(endpoint, model)
-            from app.translation.terms import hint, matching_terms
+            from app.translation.client import FREE_MAX_BYTES, free_source_language
             from app.translation.custom_terms import read_custom_terms
-            terms = () if parameters.free_translation or not self.builtins_enabled else matching_terms(
-                text, custom=read_custom_terms(getattr(self, 'terms_root', None)))
+            from app.translation.terms import hint, matching_terms, restore_terms
+            target = getattr(self, 'target', 'zh-Hans')
+            source = getattr(self, 'source_language', 'auto')
+            request_text, replacements, terms = text, {}, ()
             if parameters.free_translation:
                 key, prompt = '', ''
-            else:
+                request_text, replacements, terms = self._protect_free_terms(text)
+                if replacements and len(request_text.encode('utf-8')) > FREE_MAX_BYTES:
+                    return None, '[免费通道保护术语后超过单句字节上限，请缩短句子或切换服务]', False
+                if replacements:
+                    source = free_source_language(text, target, source)
+            elif self.builtins_enabled:
+                terms = matching_terms(text, custom=read_custom_terms(getattr(self, 'terms_root', None)))
                 prompt += hint(matches=terms)
             self._request.prices = {'input':self.price_in,'output':self.price_out}
         if self._accounting_problem():
@@ -823,7 +841,8 @@ class TranslationEngine:
             try:
                 self._request.request_id = self.journal.prepare(text, {
                     "endpoint_fingerprint": hashlib.sha256(endpoint.encode()).hexdigest(),
-                    "model": model, "prompt_fingerprint": hashlib.sha256(prompt.encode()).hexdigest(),
+                    "model": model, "prompt_fingerprint": hashlib.sha256(
+                        (repr(tuple(replacements.items())) if replacements else prompt).encode()).hexdigest(),
                     **parameters.snapshot()},
                     getattr(self._request, 'prices', {"input": self.price_in, "output": self.price_out}),
                     request_id=getattr(self._request, 'request_id', None),
@@ -855,15 +874,20 @@ class TranslationEngine:
         try:
             response = self.client.request(
                 endpoint=endpoint, api_key=key, model=model,
-                text=text, system_prompt=prompt, timeout=control.timeout(self.TIMEOUT),
-                **({'target_language': getattr(self, 'target', 'zh-Hans'),
-                    'source_language': getattr(self, 'source_language', 'auto')}
-                   if endpoint == FREE_ENDPOINT else {}),
+                text=request_text, system_prompt=prompt, timeout=control.timeout(self.TIMEOUT),
+                **({'target_language': target, 'source_language': source} if parameters.free_translation else {}),
                 max_tokens=parameters.max_tokens, parameters=parameters,
                 retry_status=self.RETRY_STATUS, retry_exceptions=self.RETRY_ON_EXC)
         except Exception as exc:
             response = ApiResponse(reason=f'翻译失败 {type(exc).__name__}；结果未知', outcome_unknown=True)
         if parameters.free_translation:
+            if response.text is not None and replacements:
+                restored = restore_terms(response.text, replacements)
+                if restored is None:
+                    response = replace(response, text=None, reason='免费服务未完整保留游戏术语，请调整措辞后重试',
+                                       retryable=False)
+                else:
+                    response = replace(response, text=restored)
             response = replace(response, usage=dict(prompt_tokens=0, completion_tokens=0, total_tokens=0))
             if response.outcome_unknown:
                 self._request.trace['failure_detail'] = response.reason
