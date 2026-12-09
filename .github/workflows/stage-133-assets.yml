@@ -1,0 +1,66 @@
+name: Stage verified LockLingo 1.3.3 release assets
+
+on:
+  push:
+    branches: [codex/accept-locklingo-1.3.3]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check the draft target
+        shell: bash
+        run: |
+          gh release view v1.3.3 --json isDraft,targetCommitish --jq '.isDraft and .targetCommitish == "08894885c7fce804f32cb1343d04cf6a9ce5497e"' | grep -Fx true
+      - name: Verify checksum, version and source commit before uploading
+        shell: bash
+        run: |
+          gh run watch 48332898682 --exit-status
+          gh run download 48332898682 --name locklingo-candidate-08894885c7fce804f32cb1343d04cf6a9ce5497e --dir candidate
+          gh release download v1.3.2 --pattern 'LockLingo-1.3.2-*-sources.zip*' --dir source
+          mkdir staging
+          python - <<'PY'
+          from hashlib import file_digest
+          import json
+          from pathlib import Path
+          import shutil
+
+          def verify(path):
+              with path.open('rb') as stream:
+                  actual = file_digest(stream, 'sha256').hexdigest()
+              expected = path.with_name(path.name + '.sha256').read_text('ascii').split()
+              assert expected == [actual, path.name], path
+              return actual
+
+          commit = '08894885c7fce804f32cb1343d04cf6a9ce5497e'
+          manifest = next(Path('candidate').rglob('candidate.json'))
+          report = json.loads(manifest.read_text('utf-8'))
+          assert report['version'] == '1.3.3' and report['source_commit'] == commit
+          shutil.copy2(manifest, 'staging/candidate.json')
+          for suffix in ('setup.exe', 'windows-x64.zip'):
+              path = manifest.parent / f'LockLingo-1.3.3-{suffix}'
+              assert report['assets'][path.name] == dict(sha256=verify(path), bytes=path.stat().st_size)
+              shutil.copy2(path, Path('staging') / path.name)
+              shutil.copy2(path.with_name(path.name + '.sha256'), Path('staging') / (path.name + '.sha256'))
+          for suffix in ('ocr-sources.zip', 'third-party-sources.zip'):
+              path = Path('source') / f'LockLingo-1.3.2-{suffix}'
+              digest = verify(path)
+              target = Path('staging') / f'LockLingo-1.3.3-{suffix}'
+              shutil.copy2(path, target)
+              target.with_name(target.name + '.sha256').write_text(f'{digest}  {target.name}\n', 'ascii')
+          PY
+          gh release view v1.3.3 --json assets --jq '.assets[] | select(.state == "uploaded") | .name + " " + .digest' > uploaded
+          for asset in staging/*; do
+            name=$(basename "$asset")
+            digest=$(sha256sum "$asset" | cut -d ' ' -f1)
+            if grep -Fxq "$name sha256:$digest" uploaded; then continue; fi
+            gh release upload v1.3.3 "$asset"
+          done
